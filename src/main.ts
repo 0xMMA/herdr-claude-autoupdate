@@ -123,14 +123,14 @@ async function ensureClock(endpoint: string): Promise<number> {
   return 1;
 }
 
-/** Asks the clock to stop. A restart in progress is finished first, which can take up to two minutes. */
+/** Asks the clock to stop. A restart in progress is finished first, which can take up to two and a half minutes. */
 async function stopClock(endpoint: string): Promise<boolean> {
   if (!(await isRunning(endpoint))) {
     console.log("clock is not running");
     return true;
   }
   await request(endpoint, "stop");
-  const deadline = Date.now() + 150_000;
+  const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
     if (!(await isRunning(endpoint))) {
       console.log("clock stopped");

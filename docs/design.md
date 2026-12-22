@@ -129,7 +129,10 @@ Details:
   if needed. Nothing is ever killed (R16).
 - **Starting.** `herdr agent start --kind claude` runs `claude` from `PATH`, which is the
   new version, quotes the arguments for the pane's shell, and waits until herdr detects
-  the agent.
+  the agent. herdr notices the exit a moment later than the plugin and until then rejects the
+  start (`agent_name_taken`, `agent_pane_busy`). It does so before typing anything, so only
+  these two errors are retried, for up to 15 seconds, and only while nothing but the shell
+  runs in the pane: if the user has started something there, the plugin leaves it alone.
 
 ## Rejected alternatives
 

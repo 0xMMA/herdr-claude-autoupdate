@@ -184,6 +184,7 @@ test("agent_not_ready from agent start still counts as started", async () => {
   herdr.screens = [EMPTY];
   herdr.startError = new HerdrError("agent_not_ready", "blocked at startup");
   assert.equal((await restartPane(candidate(), deps)).kind, "restarted");
+  assert.equal(herdr.count("agentStart"), 1);
 });
 
 test("R16: a resume that does not come up on the new version is reported as failed", async () => {
@@ -205,6 +206,78 @@ test("reuses the agent's herdr name, or derives a valid one", async () => {
   herdr.screens = [EMPTY];
   await restartPane(candidate(), deps);
   assert.equal(herdr.calls.find((c) => c.method === "agentStart")!.args[0], "reviewer");
+});
+
+test("R1: waits for herdr to release the pane when it still lists the old agent", async () => {
+  const { herdr, deps, logs } = setup();
+  herdr.agentGets = [agent({ name: "cau-w1-p2" })];
+  herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY];
+  herdr.screens = [EMPTY];
+  herdr.startRejections = [
+    new HerdrError("agent_name_taken", "agent name cau-w1-p2 is already used"),
+    new HerdrError("agent_name_taken", "agent name cau-w1-p2 is already used"),
+    new HerdrError("agent_pane_busy", "agent target pane w1:p2 is not an available shell"),
+  ];
+
+  assert.deepEqual(await restartPane(candidate(), deps), { kind: "restarted", draftRestored: undefined });
+  const starts = herdr.calls.filter((c) => c.method === "agentStart");
+  assert.equal(starts.length, 4);
+  assert.deepEqual(starts[3], starts[0], "same name, pane and arguments on every try");
+  assert.equal(logs.filter((l) => l.includes("has not released the pane yet")).length, 1, "logged once");
+});
+
+test("R16: a pane that herdr does not release in time is reported as failed", async () => {
+  const { herdr, deps } = setup();
+  herdr.agentGets = [agent()];
+  herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY];
+  herdr.screens = [EMPTY];
+  herdr.startError = new HerdrError("agent_name_taken", "agent name cau-w1-p2 is already used");
+  const before = deps.now();
+  assert.deepEqual(await restartPane(candidate(), deps), {
+    kind: "failed",
+    reason: "agent start failed: agent name cau-w1-p2 is already used",
+  });
+  assert.ok(deps.now() - before >= 10_000, "outlasts herdr's slowest process re-check (5 s)");
+  assert.ok(deps.now() - before <= 30_000, "gives up eventually");
+});
+
+test("R16: does not start Claude in a pane the user has started using meanwhile", async () => {
+  const { herdr, deps } = setup();
+  const shell = { pid: 100, name: "bash" }; // the pane's shell_pid
+  herdr.agentGets = [agent()];
+  herdr.processInfos = [processInfo([CLAUDE]), processInfo([shell]), processInfo([shell]), processInfo([{ pid: 6000, name: "vim" }])];
+  herdr.screens = [EMPTY];
+  herdr.startError = new HerdrError("agent_pane_busy", "agent target pane w1:p2 is not an available shell");
+  assert.deepEqual(await restartPane(candidate(), deps), {
+    kind: "failed",
+    reason: "agent start failed: vim was started in the pane meanwhile",
+  });
+  assert.equal(herdr.count("agentStart"), 2, "retried with only the shell in the pane, not with vim");
+});
+
+test("R1: a session the user resumed by hand meanwhile counts as restarted", async () => {
+  const { herdr, deps, setSessions } = setup();
+  herdr.onAgentStart = () => setSessions([session({ pid: 6000, version: INSTALLED })]);
+  herdr.agentGets = [agent()];
+  herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY, processInfo([{ pid: 6000, name: "claude" }])];
+  herdr.screens = [EMPTY];
+  herdr.startError = new HerdrError("agent_pane_busy", "agent target pane w1:p2 is not an available shell");
+  assert.deepEqual(await restartPane(candidate(), deps), { kind: "restarted", draftRestored: undefined });
+  assert.equal(herdr.count("agentStart"), 1);
+});
+
+test("R16: a start that herdr may have typed into the pane is never repeated", async () => {
+  const { herdr, deps } = setup();
+  herdr.onAgentStart = undefined;
+  herdr.agentGets = [agent()];
+  herdr.screens = [EMPTY];
+  for (const code of ["timeout", "herdr_failed", "agent_start_failed", "agent_start_input_failed", "agent_name_not_found"]) {
+    herdr.calls = [];
+    herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY];
+    herdr.startError = new HerdrError(code, code);
+    assert.deepEqual(await restartPane(candidate(), deps), { kind: "failed", reason: `agent start failed: ${code}` });
+    assert.equal(herdr.count("agentStart"), 1, code);
+  }
 });
 
 test("sameDraft ignores re-wrapping", () => {

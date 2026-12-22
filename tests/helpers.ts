@@ -91,7 +91,10 @@ export class FakeHerdr implements Herdr {
   agentGets: AgentInfo[] = [];
   processInfos: ProcessInfo[] = [];
   screens: string[] = [];
+  /** Rejects every agentStart. */
   startError: Error | undefined;
+  /** Rejections for the first agentStart calls, one per call; later calls succeed. */
+  startRejections: Error[] = [];
   openPaneError: Error | undefined;
   onOpenPane: ((env: Record<string, string>) => void) | undefined;
   onAgentStart: (() => void) | undefined;
@@ -133,6 +136,8 @@ export class FakeHerdr implements Herdr {
   }
   async agentStart(name: string, paneId: string, args: string[], timeoutMs: number): Promise<void> {
     this.calls.push({ method: "agentStart", args: [name, paneId, args, timeoutMs] });
+    const rejection = this.startRejections.shift();
+    if (rejection) throw rejection;
     this.onAgentStart?.();
     if (this.startError) throw this.startError;
   }

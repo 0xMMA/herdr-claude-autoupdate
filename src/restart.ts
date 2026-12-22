@@ -53,6 +53,15 @@ export type CountdownAnswer = "proceed" | "cancel" | "unavailable" | "no-answer"
 const AGENT_START_TIMEOUT_MS = 60_000;
 const EXIT_WAIT_MS = 5_000;
 const VERIFY_TIMEOUT_MS = 30_000;
+/** herdr usually notices an exited agent within a second; its slowest process re-check runs every 5 s. */
+const PANE_RELEASE_TIMEOUT_MS = 15_000;
+
+/**
+ * How herdr rejects a start while it still lists the old agent: the name is "taken" by the
+ * pane itself, or the pane is "busy". Both are raised before herdr types anything into the
+ * pane; any other error may come after that and must not be retried.
+ */
+const PANE_NOT_RELEASED: ReadonlySet<string> = new Set(["agent_name_taken", "agent_pane_busy"]);
 
 /** herdr agent names: `[a-z][a-z0-9_-]{0,31}`. */
 export function agentNameFor(paneId: string): string {
@@ -76,6 +85,31 @@ async function screenOf(deps: RestartDeps, paneId: string): Promise<ScreenInfo> 
 export function sameDraft(a: string, b: string): boolean {
   const norm = (s: string) => s.replace(/\s+/g, " ").trim();
   return norm(a) !== "" && norm(a) === norm(b);
+}
+
+/**
+ * Starts Claude in the pane, waiting for herdr to notice that the old process is gone.
+ * Never waits for the user: once anything but the shell runs in the pane, it is theirs.
+ */
+async function startInReleasedPane(deps: RestartDeps, name: string, paneId: string, oldPid: number, args: string[]): Promise<void> {
+  const { herdr } = deps;
+  const since = deps.now();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await herdr.agentStart(name, paneId, args, AGENT_START_TIMEOUT_MS);
+      return;
+    } catch (error) {
+      if (!(error instanceof HerdrError && PANE_NOT_RELEASED.has(error.code))) throw error;
+      if (deps.now() - since >= PANE_RELEASE_TIMEOUT_MS) throw error;
+      if (attempt === 1) deps.log(`${paneId}: herdr has not released the pane yet (${error.code}); trying again`);
+    }
+    await deps.sleep(500);
+    const info = await herdr.processInfo(paneId);
+    // The user resumed Claude by hand; the caller checks whether it is this session.
+    if (claudeStillInForeground(info, oldPid)) return;
+    const other = info.foreground_processes.find((p) => p.pid !== info.shell_pid);
+    if (other) throw new HerdrError("pane_in_use", `${other.name} was started in the pane meanwhile`);
+  }
 }
 
 interface Fresh {
@@ -196,7 +230,7 @@ async function act(candidate: Assessment, fresh: Fresh, rebuilt: RebuiltArgs, de
   const name = fresh.agent.name ?? agentNameFor(paneId);
   let blockedAtStart = false;
   try {
-    await herdr.agentStart(name, paneId, rebuilt.args, AGENT_START_TIMEOUT_MS);
+    await startInReleasedPane(deps, name, paneId, session.pid, rebuilt.args);
   } catch (error) {
     // Blocked at startup (a dialog) still means Claude is running; it may need the user.
     if (!(error instanceof HerdrError && error.code === "agent_not_ready")) {

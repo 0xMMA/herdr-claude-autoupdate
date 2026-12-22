@@ -6,6 +6,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A pane could be left at the shell prompt, without Claude, with `agent start failed: agent
+  name … is already used`. herdr notices the exit of the old Claude a moment later than the
+  plugin; the start is now repeated until herdr has released the pane (up to 15 seconds).
+
 ## [0.2.0] - 2026-10-04
 
 ### Added
