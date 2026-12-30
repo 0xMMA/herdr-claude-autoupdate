@@ -136,6 +136,9 @@ Two steps make the plugin handle these sessions as well:
    CLAUDE_CONFIG_DIR=~/.claude-work herdr integration install claude
    ```
 
+   Skip this if the directory shares its `settings.json` with one that already has the
+   integration, for example through a symlink. herdr would add its hook a second time.
+
 2. List the command and its directory in `config.json`:
 
    ```json
@@ -166,6 +169,60 @@ sessions of that profile are spared until you change `config.json` or run the `t
 or until the next Claude Code version.
 
 A `CLAUDE_CONFIG_DIR` set in the `env` block of `~/.claude/settings.json` is not supported.
+
+#### When herdr itself restarts
+
+After a restart of its server, herdr resumes every Claude session with plain
+`claude --resume <id>`, also those of a profile. **If your profiles share `projects`, the
+session is then opened under the default account.** Claude Code 2.1.339 and later ask before
+they continue a session of another account, but in our test with API keys it went on without
+asking. If `projects` is not shared, Claude does not find the session. This plugin is not
+involved in that, but there are two ways to avoid it:
+
+- Turn resuming off in herdr's `config.toml`:
+
+  ```toml
+  [session]
+  resume_agents_on_restore = false
+  ```
+
+- Or tell herdr the right command with a `SessionStart` hook in the `settings.json` of each
+  profile, next to the one herdr has installed:
+
+  <details>
+  <summary>Hook that makes herdr resume a session with its profile's command</summary>
+
+  Save it as `~/.claude/hooks/herdr-resume.sh`. It needs `jq` and expects the command to be
+  named like the directory (`claude-work` for `~/.claude-work`); an alias works too. As with
+  every restart of herdr, launch flags are not kept. If you already have a hook that calls
+  `herdr pane report-agent`, append the command there instead.
+
+  ```bash
+  #!/usr/bin/env bash
+  [ "${HERDR_ENV:-}" = 1 ] || exit 0
+  session=$(jq -r .session_id) && [ -n "$session" ] || exit 0
+  command=$(basename "${CLAUDE_CONFIG_DIR:-claude}")
+  command=${command#.}
+  {
+    # herdr needs a moment to recognize Claude. Comparing the session keeps out a new
+    # `claude -p` that runs inside this session and has inherited its pane.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 0.5
+      current=$("$HERDR_BIN_PATH" pane get "$HERDR_PANE_ID" | jq -r .result.pane.agent_session.value)
+      [ "$current" = "$session" ] || continue
+      "$HERDR_BIN_PATH" pane report-agent-session "$HERDR_PANE_ID" \
+        --source claude-profile-resume --agent claude -- "$command" --resume "$session" && break
+    done
+  } >/dev/null 2>&1 &
+  ```
+
+  ```json
+  { "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "bash ~/.claude/hooks/herdr-resume.sh" }] }] } }
+  ```
+
+  Tested with herdr 0.9.5. Based on a hook by @mauro-mascia.
+
+  </details>
 
 ## Actions
 
@@ -211,7 +268,7 @@ Start with the status action; it shows each outdated pane with the reason it is 
 | `quiet period` | The session became idle less than `quiet_seconds` ago. |
 | `prompt box not visible (dialog open?)` | A question, permission prompt or menu is open. Answer it. |
 | `unsent draft contains attachments` | Drafts with pasted text blocks or images are not moved. Send or clear it. |
-| `focused and the countdown could not be shown` | Another herdr popup or modal was open. It retries. |
+| `focused and the countdown could not be shown` | Another herdr popup was open, for example the status. herdr shows one at a time. Close it; the plugin tries again after 3 minutes. |
 | `waiting: …` | The pane was skipped right before acting (reason shown); it is retried after 3 minutes, other panes go first. |
 | `session directory differs from the pane's shell directory` | The session lives in another directory (e.g. started with `--worktree`) and cannot be resumed in place. Restart it yourself. |
 | `folder not trusted permanently` | Claude would ask "Do you trust this folder?" on start (always in your home directory, and in git repositories without their own trust entry). Restart it yourself, or start Claude there once and answer the trust question. |

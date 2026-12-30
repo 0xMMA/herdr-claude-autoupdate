@@ -191,7 +191,9 @@ async function status(paths: ReturnType<typeof resolvePaths>, waitForKey: boolea
 
   console.log(lines.join("\n"));
   if (waitForKey && process.stdin.isTTY) {
-    console.log("\npress any key to close");
+    // herdr shows one popup at a time, so this one keeps the countdown from opening.
+    const blocks = snapshot && !snapshot.config.dryRun ? " (no countdown can open for the focused pane until then)" : "";
+    console.log(`\npress any key to close${blocks}`);
     process.stdin.setRawMode(true);
     process.stdin.resume();
     await new Promise((resolve) => process.stdin.once("data", resolve));

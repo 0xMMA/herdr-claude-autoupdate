@@ -180,6 +180,11 @@ Details:
 - **Profiles** are only recognized when `CLAUDE_CONFIG_DIR` comes from the environment. Set in
   `~/.claude/settings.json`, it moves the sessions but not `.claude.json` (observed with
   2.1.356), so folder trust cannot be read and the sessions wait.
+- **herdr's own restore does not know profiles.** After a restart of its server it resumes with
+  plain `claude --resume <id>`, so a profile's session is opened under the default account if
+  `projects` is shared (observed with herdr 0.9.5; see R18 for when Claude Code asks first). herdr takes another command per
+  pane, but it has to be reported again for every new session. The clock looks at sessions only
+  after an update, so this is left to a hook in the README.
 - **A profile's launcher must put its own flags first.** One that appends `--permission-mode`
   after the passed arguments overrides the live mode.
 - **Configuration is per user**, shared by all herdr sessions on a machine (herdr keeps

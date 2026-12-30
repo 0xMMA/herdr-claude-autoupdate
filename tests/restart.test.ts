@@ -437,13 +437,17 @@ test("R18: nothing is typed while anything but the shell runs in the pane", asyn
   // herdr leaves out what it may not inspect, e.g. sudo on macOS.
   const hidden = setupWork();
   hidden.herdr.processInfos = [processInfo([CLAUDE]), processInfo([])];
-  assert.deepEqual(await restartPane(hidden.work, hidden.deps), { kind: "failed", reason: "an unknown program is running in the pane" });
+  assert.deepEqual(await restartPane(hidden.work, hidden.deps), {
+    kind: "failed",
+    reason: "an unknown program is still running in the pane, so claude-work was not typed",
+    launcherFailed: true,
+  });
   assert.equal(typed(hidden.herdr).length, 0);
 
   const busy = setupWork();
   busy.herdr.processInfos = [processInfo([CLAUDE]), processInfo([{ pid: 300, name: "vim" }])];
   const outcome = await restartPane(busy.work, busy.deps);
-  assert.deepEqual(outcome, { kind: "failed", reason: "vim is running in the pane" });
+  assert.deepEqual(outcome, { kind: "failed", reason: "vim is still running in the pane, so claude-work was not typed", launcherFailed: true });
   assert.equal(typed(busy.herdr).length, 0);
 });
 
@@ -530,13 +534,17 @@ test("R18: a launcher that does not bring the session back is named", async () =
   assert.deepEqual(await restartPane(work, deps), { kind: "failed", reason: "claude-work did not bring the session back", launcherFailed: true });
 });
 
-test("R18: a wrapper that does not end after Claude is the launcher's fault", async () => {
-  const { herdr, deps, work } = setupWork();
+test("R18: a launcher that goes on after Claude has exited is named", async () => {
+  // A wrapper script runs beside Claude from the start; what a shell function calls next does not.
   const wrapper = { pid: 300, name: "bash" };
-  herdr.processInfos = [processInfo([wrapper, CLAUDE]), processInfo([wrapper])];
-  const outcome = await restartPane(work, deps);
-  assert.deepEqual(outcome, { kind: "failed", reason: "claude-work (bash) keeps running after Claude has exited", launcherFailed: true });
-  assert.equal(typed(herdr).length, 0);
+  const next = { pid: 301, name: "rsync" };
+  for (const [before, after] of [[[wrapper, CLAUDE], [next, wrapper]], [[CLAUDE], [next]]]) {
+    const { herdr, deps, work } = setupWork();
+    herdr.processInfos = [processInfo(before!), processInfo(after!)];
+    const outcome = await restartPane(work, deps);
+    assert.deepEqual(outcome, { kind: "failed", reason: "rsync is still running in the pane, so claude-work was not typed", launcherFailed: true });
+    assert.equal(typed(herdr).length, 0);
+  }
 });
 
 test("R18: the launcher is not blamed when it was never typed", async () => {
@@ -545,4 +553,14 @@ test("R18: the launcher is not blamed when it was never typed", async () => {
   herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY, processInfo([{ pid: 6000, name: "claude" }])];
   assert.deepEqual(await restartPane(work, deps), { kind: "failed", reason: "the resumed session did not come up" });
   assert.equal(typed(herdr).length, 0);
+});
+
+test("R18: a default session that lands in a profile is reported as the launcher's fault", async () => {
+  // The shell exports CLAUDE_CONFIG_DIR, but config.json has no entry for plain claude.
+  const { herdr, deps, work } = setupWork();
+  const standard = { ...work, session: { ...work.session, profile: profile("claude", "/home/u/.claude") } };
+  let sessions = [standard.session];
+  herdr.onAgentStart = () => (sessions = [{ ...work.session, pid: 6000, version: "2.1.290" }]);
+  const outcome = await restartPane(standard, { ...deps, readSessions: () => sessions });
+  assert.deepEqual(outcome, { kind: "failed", reason: "came back under claude-work instead of claude; exit it and resume it yourself", launcherFailed: true });
 });

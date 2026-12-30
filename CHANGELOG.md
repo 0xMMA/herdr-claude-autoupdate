@@ -13,6 +13,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   command that belongs to the profile. (#7, thanks @mauro-mascia for the report and a first
   implementation)
 
+### Changed
+
+- The status popup says that no countdown can open for the focused pane while it is open.
+
 ### Fixed
 
 - Launch flags that an alias or wrapper adds on every start no longer pile up on the command

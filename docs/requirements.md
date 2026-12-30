@@ -201,8 +201,9 @@ user on Linux and macOS; values of flags that can hold credentials are masked in
 **Requirement:** A session that runs under its own Claude config directory
 (`CLAUDE_CONFIG_DIR`) is resumed under the same one, or not touched at all.
 **Rationale:** The directory decides which account is used. A session that quietly continues
-under another account is worse than an old version, and with a shared `projects` folder
-nothing would show it.
+under another account is worse than an old version. With a shared `projects` folder that can
+happen: Claude Code asks before it continues a session of another account (since 2.1.339), but
+did not with API keys (observed with 2.1.358).
 **Acceptance:**
 - `profiles` maps the command that starts Claude to its config directory. Without the
   setting nothing changes.

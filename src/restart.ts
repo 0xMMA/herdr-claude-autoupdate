@@ -97,14 +97,15 @@ export function sameDraft(a: string, b: string): boolean {
 /**
  * Starts Claude in the pane, waiting for herdr to notice that the old process is gone.
  * Never waits for the user: once anything but the shell runs in the pane, it is theirs.
+ * Returns false when the user has already started Claude there.
  */
-async function startInReleasedPane(deps: RestartDeps, name: string, paneId: string, oldPid: number, args: string[]): Promise<void> {
+async function startInReleasedPane(deps: RestartDeps, name: string, paneId: string, oldPid: number, args: string[]): Promise<boolean> {
   const { herdr } = deps;
   const since = deps.now();
   for (let attempt = 1; ; attempt++) {
     try {
       await herdr.agentStart(name, paneId, args, AGENT_START_TIMEOUT_MS);
-      return;
+      return true;
     } catch (error) {
       if (!(error instanceof HerdrError && PANE_NOT_RELEASED.has(error.code))) throw error;
       if (deps.now() - since >= PANE_RELEASE_TIMEOUT_MS) throw error;
@@ -113,7 +114,7 @@ async function startInReleasedPane(deps: RestartDeps, name: string, paneId: stri
     await deps.sleep(500);
     const info = await herdr.processInfo(paneId);
     // The user resumed Claude by hand; the caller checks whether it is this session.
-    if (claudeStillInForeground(info, oldPid)) return;
+    if (claudeStillInForeground(info, oldPid)) return false;
     const other = info.foreground_processes.find((p) => p.pid !== info.shell_pid);
     if (other) throw new HerdrError("pane_in_use", `${other.name} was started in the pane meanwhile`);
   }
@@ -122,29 +123,30 @@ async function startInReleasedPane(deps: RestartDeps, name: string, paneId: stri
 /**
  * Types a profile's launcher into the pane. Unlike `herdr agent start`, `pane run` types into
  * whatever is running, so this first waits until only the shell is left (a wrapper script may
- * still be cleaning up after Claude).
+ * still be cleaning up after Claude). Returns false when the user has already started Claude
+ * there, or names the program that did not end in time.
  */
 async function typeInReleasedPane(
   deps: RestartDeps,
   paneId: string,
   oldPid: number,
   line: string,
-): Promise<{ typed: boolean } | { inUseBy: ForegroundProcess | undefined }> {
+): Promise<boolean | { inUseBy: string }> {
   const { herdr } = deps;
   const since = deps.now();
   for (;;) {
     const info = await herdr.processInfo(paneId);
     // The user resumed Claude by hand; the caller checks whether it is this session.
-    if (claudeStillInForeground(info, oldPid)) return { typed: false };
+    if (claudeStillInForeground(info, oldPid)) return false;
     // The shell must be listed: herdr leaves out processes it may not inspect (e.g. sudo).
     const running = info.foreground_processes;
     const other = running.find((p) => p.pid !== info.shell_pid);
     if (running.length > 0 && !other) break;
-    if (deps.now() - since >= PANE_RELEASE_TIMEOUT_MS) return { inUseBy: other };
+    if (deps.now() - since >= PANE_RELEASE_TIMEOUT_MS) return { inUseBy: other?.name ?? "an unknown program" };
     await deps.sleep(500);
   }
   await herdr.runInPane(paneId, line);
-  return { typed: true };
+  return true;
 }
 
 /** How Claude is started again. */
@@ -179,8 +181,6 @@ function planLaunch(session: ClaudeSession, fresh: Fresh, deps: RestartDeps): La
 interface Fresh {
   agent: AgentInfo;
   proc: ForegroundProcess;
-  /** What else runs in the foreground, e.g. the wrapper script that started Claude. */
-  beside: number[];
   screen: ScreenInfo;
 }
 
@@ -201,15 +201,13 @@ async function freshCheck(candidate: Assessment, deps: RestartDeps): Promise<Fre
   if (!file) return "the session file is gone";
   if (file.status !== "idle") return `claude is ${file.status}`;
 
-  const info = await herdr.processInfo(paneId);
-  const proc = findClaudeProcess(info, session);
+  const proc = findClaudeProcess(await herdr.processInfo(paneId), session);
   if (!proc) return "claude is not the pane's foreground process";
 
   const screen = await screenOf(deps, paneId);
   const verdict = screenGate(screen, deps.config);
   if (!verdict.ok) return verdict.reason;
-  const beside = info.foreground_processes.map((p) => p.pid).filter((pid) => pid !== proc.pid);
-  return { agent, proc, beside, screen };
+  return { agent, proc, screen };
 }
 
 /**
@@ -299,20 +297,18 @@ async function act(candidate: Assessment, fresh: Fresh, launch: Launch, deps: Re
   await deps.sleep(500);
   const { launcher } = session.profile;
   let blockedAtStart = false;
-  let typed = false;
+  // False when the user resumed Claude by hand before the plugin could.
+  let started = true;
   try {
     if (launch.line !== undefined) {
       const result = await typeInReleasedPane(deps, paneId, session.pid, launch.line);
-      if ("inUseBy" in result) {
-        const { inUseBy } = result;
-        // The user may have started something, but what ran beside Claude is the launcher itself.
-        if (inUseBy && fresh.beside.includes(inUseBy.pid)) {
-          return { kind: "failed", reason: `${launcher} (${inUseBy.name}) keeps running after Claude has exited`, launcherFailed: true };
-        }
-        return { kind: "failed", reason: `${inUseBy?.name ?? "an unknown program"} is running in the pane` };
+      if (typeof result === "object") {
+        // Usually a wrapper or function that does more after Claude. The user may have started
+        // something just now, but a needless pause costs less than ending the other sessions.
+        return { kind: "failed", reason: `${result.inUseBy} is still running in the pane, so ${launcher} was not typed`, launcherFailed: true };
       }
-      typed = result.typed;
-    } else await startInReleasedPane(deps, fresh.agent.name ?? agentNameFor(paneId), paneId, session.pid, launch.rebuilt.args);
+      started = result;
+    } else started = await startInReleasedPane(deps, fresh.agent.name ?? agentNameFor(paneId), paneId, session.pid, launch.rebuilt.args);
   } catch (error) {
     // Blocked at startup (a dialog) still means Claude is running; it may need the user.
     if (!(error instanceof HerdrError && error.code === "agent_not_ready")) {
@@ -335,7 +331,7 @@ async function act(candidate: Assessment, fresh: Fresh, launch: Launch, deps: Re
     deps,
   );
   if (!resumed) {
-    if (typed) {
+    if (started && launch.line !== undefined) {
       blockedAtStart = await isBlocked(deps, paneId);
       if (!blockedAtStart) return { kind: "failed", reason: `${launcher} did not bring the session back`, launcherFailed: true };
     }
@@ -349,7 +345,7 @@ async function act(candidate: Assessment, fresh: Fresh, launch: Launch, deps: Re
 
   if (resumed.profile.launcher !== launcher) {
     const reason = `came back under ${resumed.profile.launcher} instead of ${launcher}; exit it and resume it yourself`;
-    return typed ? { kind: "failed", reason, launcherFailed: true } : { kind: "failed", reason };
+    return started ? { kind: "failed", reason, launcherFailed: true } : { kind: "failed", reason };
   }
 
   // The draft goes back first: it must not depend on the version check below.
