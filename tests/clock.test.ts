@@ -229,3 +229,96 @@ test("claude_path may start with ~", async () => {
   await clock.check();
   assert.equal(clock.snapshot().launcher, undefined);
 });
+
+const NOT_ON_WINDOWS = { skip: process.platform === "win32" && "profiles are not supported on Windows" };
+
+test("R18: a profile's session is judged by the profile's own trusted folders", NOT_ON_WINDOWS, async () => {
+  const work = join(tempDir(), "claude-work");
+  mkdirSync(work);
+  const { clock, herdr, store } = setup({ fake_installed_version: "2.1.290", dry_run: true, quiet_seconds: 0, profiles: { "claude-work": work } });
+  writeSession(join(work, "sessions"), session({ pid: 77, sessionId: "work-one", cwd: "/work/project", version: "2.1.289" }));
+  const pane = agent({ pane_id: "w1:p5", agent_session: { value: "work-one" } });
+  herdr.agents = [pane];
+  herdr.agentGets = [pane];
+  herdr.processInfos = [{ pane_id: "w1:p5", shell_pid: 1, foreground_processes: [{ pid: 77, name: "claude", argv: ["claude"] }] }];
+  herdr.screens = [PROMPT_BOX];
+
+  // /work is trusted in the default profile only.
+  writeFileSync(join(work, ".claude.json"), JSON.stringify({ projects: {} }));
+  await clock.check();
+  assert.match(clock.snapshot().panes[0]!.status, /not trusted/);
+  assert.equal(clock.snapshot().panes[0]!.launcher, "claude-work");
+
+  writeFileSync(join(work, ".claude.json"), JSON.stringify({ projects: { "/work": { hasTrustDialogAccepted: true } } }));
+  clock["reloadRequested"] = true;
+  await clock.check();
+  assert.equal(store.readMarks()["work-one"]?.result, "dry-run");
+  assert.match(store.tailLog(5).join("\n"), /would restart with: claude-work --permission-mode auto --resume work-one/);
+});
+
+test("R18: a problem with the profiles is logged once and shown in the status", NOT_ON_WINDOWS, async () => {
+  const { clock, paths, store } = setup({ fake_installed_version: "2.1.290", profiles: { "claude-work": join(tempDir(), "missing") } });
+  writeSession(paths.sessionsDir, session({ version: "2.1.289", status: "busy" }));
+  await clock.check();
+  await clock.check();
+  assert.equal(store.tailLog(50).filter((line) => line.includes("does not exist")).length, 1);
+  assert.match(clock.snapshot().configWarnings.join(), /\(claude-work\) does not exist/);
+});
+
+test("R18: after a launcher failed, the profile's other sessions are spared until the config is reloaded", NOT_ON_WINDOWS, async () => {
+  const work = join(tempDir(), "claude-work");
+  mkdirSync(work);
+  writeFileSync(join(work, ".claude.json"), JSON.stringify({ projects: { "/work": { hasTrustDialogAccepted: true } } }));
+  const { clock, herdr, store, writeConfig } = setup({ fake_installed_version: "2.1.290", dry_run: false, quiet_seconds: 0, profiles: { "claude-work": work } });
+  const pane = (n: number) => agent({ pane_id: `w1:p${n}`, agent_session: { value: `work-${n}` } });
+  for (const n of [1, 2]) writeSession(join(work, "sessions"), session({ pid: n, sessionId: `work-${n}`, version: "2.1.289", statusUpdatedAt: n }));
+  herdr.agents = [pane(1), pane(2)];
+  herdr.agentGets = [pane(1)];
+  // Claude exits, the launcher is typed, and no session comes up.
+  const shell = { pane_id: "w1:p1", shell_pid: 100, foreground_processes: [{ pid: 100, name: "bash", argv: ["bash"] }] };
+  herdr.processInfos = [{ ...shell, foreground_processes: [{ pid: 1, name: "claude", argv: ["claude"] }] }, shell];
+  herdr.screens = [PROMPT_BOX];
+  clock["restartDeps"] = ((original) => async (installed: string) => {
+    let now = Date.now();
+    return { ...(await original.call(clock, installed)), sleep: async (ms: number) => void (now += ms), now: () => now };
+  })(clock["restartDeps"]);
+
+  await clock.check();
+  assert.equal(store.readMarks()["work-1"]?.reason, "claude-work did not bring the session back");
+  const calls = herdr.calls.length;
+  await clock.check();
+  assert.equal(store.readMarks()["work-2"], undefined, "not touched");
+  assert.equal(herdr.calls.length, calls, "herdr is not even asked");
+  assert.match(clock.snapshot().panes.find((p) => p.sessionId === "work-2")!.status, /claude-work did not bring a session back/);
+
+  // A new Claude version gives the launcher another try, and so does a reload.
+  clock["config"].fakeInstalledVersion = "2.1.291";
+  herdr.agentGets = [pane(1)];
+  herdr.processInfos = [{ ...shell, foreground_processes: [{ pid: 1, name: "claude", argv: ["claude"] }] }, shell];
+  await clock.check();
+  assert.equal(store.readMarks()["work-1"]?.version, "2.1.291");
+  assert.equal(store.readMarks()["work-2"], undefined, "one session per version, not all of them");
+
+  writeConfig({ fake_installed_version: "2.1.291", dry_run: false, quiet_seconds: 0, profiles: { "claude-work": work } });
+  herdr.agentGets = [pane(2)];
+  herdr.processInfos = [{ ...shell, foreground_processes: [{ pid: 2, name: "claude", argv: ["claude"] }] }, shell];
+  await clock.check();
+  assert.equal(store.readMarks()["work-2"]?.result, "failed", "tried again after a reload");
+});
+
+test("R18: the clock keeps looking while a process cannot be assigned to one profile", NOT_ON_WINDOWS, async () => {
+  const dirs = ["claude-work", "claude-oss"].map((name) => join(tempDir(), name));
+  const profiles = { "claude-work": dirs[0]!, "claude-oss": dirs[1]! };
+  const { clock } = setup({ fake_installed_version: "2.1.290", quiet_seconds: 0, profiles });
+  const one = session({ pid: 7, sessionId: "one", version: "2.1.289", status: "busy", statusUpdatedAt: 5 });
+  for (const dir of dirs) writeSession(join(dir, "sessions"), one);
+  await clock.check();
+  assert.equal(clock.snapshot().mode, "update");
+  assert.deepEqual(clock.snapshot().panes, []);
+  assert.match(clock.snapshot().configWarnings.join(), /claude-work and claude-oss have the same session file 7\.json/);
+
+  writeSession(join(dirs[0]!, "sessions"), { ...one, statusUpdatedAt: 6 });
+  await clock.check();
+  assert.deepEqual(clock.snapshot().panes.map((p) => p.launcher), ["claude-work"]);
+  assert.deepEqual(clock.snapshot().configWarnings, []);
+});

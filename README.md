@@ -44,7 +44,8 @@ The plugin never installs updates itself; Claude Code's own updater keeps doing 
 
 - herdr 0.9.3 or newer, with herdr's Claude Code integration installed
   (`herdr integration install claude`; check with `herdr integration status`). It tells
-  herdr which session runs in which pane; without it no pane can be matched.
+  herdr which session runs in which pane; without it no pane can be matched. With
+  [several accounts](#several-claude-accounts) it is needed once per config directory.
 - Node.js 22.18 or newer on the `PATH` of the herdr server (`node --version`)
 - Claude Code installed with the native installer, npm, Homebrew or WinGet. The plugin
   looks for `claude` on the herdr server's `PATH` and in the standard install locations;
@@ -112,7 +113,59 @@ All settings are optional.
 | `rescue_drafts` | `true` | Keep unsent drafts across the restart. `false`: panes with a draft wait instead. |
 | `toast` | `false` | Show a herdr notification after each restart or failure. |
 | `claude_path` | – | Use this `claude` launcher instead of searching the herdr server's `PATH` and the standard locations (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`). It must be the same `claude` your panes start, and the launcher itself (e.g. `~/.local/bin/claude`), not a versioned binary under `~/.local/share/claude/versions/`, or updates are never noticed. |
+| `profiles` | – | Further Claude config directories, each with the command that starts it: see [Several Claude accounts](#several-claude-accounts). |
 | `fake_installed_version` | – | Testing only: pretend this Claude Code version is installed. |
+
+### Several Claude accounts
+
+*Linux and macOS only for now; on Windows the setting is ignored.*
+
+Claude Code can stay signed in to several accounts at once when each one has its own
+[`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts),
+usually behind an alias:
+
+```sh
+alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude'
+```
+
+Two steps make the plugin handle these sessions as well:
+
+1. Install herdr's integration into each directory, so herdr knows their session ids:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-work herdr integration install claude
+   ```
+
+2. List the command and its directory in `config.json`:
+
+   ```json
+   { "profiles": { "claude-work": "~/.claude-work" } }
+   ```
+
+The session is then resumed by typing `claude-work <same flags> --resume <same session>` into
+the pane. The command can be an alias, a function or a script, as long as it passes its
+arguments on to `claude`, after any flags of its own (`claude --model opus "$@"`). Plain
+`claude` needs no entry: it stands for `~/.claude`, or for the `CLAUDE_CONFIG_DIR` that
+herdr's server was started with. If only your shells export `CLAUDE_CONFIG_DIR`, add an entry
+for `"claude"`.
+
+The plugin leaves a session alone, and says so in the status, when it cannot be sure to bring
+it back unchanged:
+
+- two commands lead to the same `sessions` folder, for example through a symlink (sharing
+  `projects` is fine), or a config directory was copied while the session was open;
+- the session was started in bypass mode and you have switched it off since: if the flag is
+  part of the command, it would be switched on again;
+- a launch argument contains a line break, another control character, an apostrophe, a double
+  backslash or a backslash at the end. The supported shells (sh, bash, zsh, ksh, fish,
+  PowerShell 7.3+) do not agree on how to type these;
+- herdr does not know the launch arguments, which is always the case under WSL.
+
+If the command does not bring a session back, for example because of a typo, the other
+sessions of that profile are spared until you change `config.json` or run the `tick` action,
+or until the next Claude Code version.
+
+A `CLAUDE_CONFIG_DIR` set in the `env` block of `~/.claude/settings.json` is not supported.
 
 ## Actions
 
@@ -164,6 +217,8 @@ Start with the status action; it shows each outdated pane with the reason it is 
 | `folder not trusted permanently` | Claude would ask "Do you trust this folder?" on start (always in your home directory, and in git repositories without their own trust entry). Restart it yourself, or start Claude there once and answer the trust question. |
 | `not in a herdr pane on this server` | The session runs outside herdr, on another machine, or herdr's Claude integration is missing. It is never touched. |
 | `failed: …` | See the log. The pane is not retried until the next Claude Code version. |
+| `… did not bring a session back` | The profile's command failed in the pane; look there for the error. Fix it, then run the `tick` action. |
+| A Claude pane is missing | It runs under another `CLAUDE_CONFIG_DIR`; see [Several Claude accounts](#several-claude-accounts). |
 | `clock: NOT running` | Run the `ensure-clock` action. |
 | `claude: not found`, or a different `claude` than your shell uses | herdr's server has its own `PATH`. Set `claude_path` in `config.json` to the launcher your panes run (`which claude` / `where claude`). |
 

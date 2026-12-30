@@ -119,6 +119,21 @@ Details:
   but the search stops at the git repository root, and the home directory never counts
   (observed with Claude Code 2.1 on Windows). Untrusted sessions are never restarted; an
   unreadable config means "wait", not "give up".
+- **Profiles.** Claude Code keeps settings, sessions, folder trust and the login in its config
+  directory, `~/.claude` or `CLAUDE_CONFIG_DIR`. A session file does not name its directory, so
+  a session belongs to the profile in whose folder the file lies, and folders shared by
+  several profiles are left out. herdr's `agent start` always runs plain `claude` and cannot
+  set a variable, so a profile's session is resumed by typing its launcher with
+  `herdr pane run`. That command types into whatever runs in the pane, so the plugin first
+  waits until herdr lists the shell and nothing else. On Windows herdr's list never shows
+  other programs (`agent start` checks for them itself), so profiles are not supported there.
+  The plugin also restores the pane's agent name, which
+  `agent start` would do. The launcher, and not just the variable, belongs to the profile
+  because aliases and wrappers often set more than the directory.
+- **Typed arguments.** The pane's shell is not known before Claude has exited, which is too late
+  to refuse. `src/shell.ts` therefore uses only what all supported shells read the same way
+  and rejects the rest before the first key. herdr reports no arguments for agents under WSL;
+  unknown arguments are refused too, because a bypass flag could be among them.
 - **Failures.** Once the first key has been sent, every error ends in a recorded
   `failed` outcome (log, optional notification); the session is not tried again for this
   version.
@@ -127,7 +142,7 @@ Details:
   it is a placeholder, not a draft. Option lists and dialog hints mean "not the prompt box".
 - **Stopping.** Two `Ctrl+C` on an empty prompt exit Claude Code cleanly. A third is sent
   if needed. Nothing is ever killed (R16).
-- **Starting.** `herdr agent start --kind claude` runs `claude` from `PATH`, which is the
+- **Starting.** For the default profile, `herdr agent start --kind claude` runs `claude` from `PATH`, which is the
   new version, quotes the arguments for the pane's shell, and waits until herdr detects
   the agent. herdr notices the exit a moment later than the plugin and until then rejects the
   start (`agent_name_taken`, `agent_pane_busy`). It does so before typing anything, so only
@@ -143,6 +158,11 @@ Details:
 | herdr event hooks (`pane.agent_status_changed`, …) | Each event starts a new process; during active work that is dozens per minute for nothing (R11). Events also cannot measure "idle for two minutes" or notice an update that lands while nothing happens. |
 | Disabling Claude Code's auto-updater and running `claude update` from the plugin | Turns off a core feature to hide a notice (R8). |
 | Python | Not installed by default on Windows; requires per-platform launchers (`python3`, `py`, `python`). Node.js is present where Claude Code is commonly used and runs TypeScript directly (R13). |
+| Starting a profile with `CLAUDE_CONFIG_DIR=… claude` instead of its launcher | Loses everything else the user's alias or wrapper sets, and the syntax differs between shells. |
+| Exporting `CLAUDE_CONFIG_DIR` in the pane's shell before `herdr agent start` | Stays set after Claude exits: the next `claude` typed there would use the wrong account. |
+| Passing `CLAUDE_CONFIG_DIR` with `--settings '{"env": …}'` | Not documented for this variable, and observed (2.1.356) to mix two profiles: login and settings of one, `.claude.json` of the other. |
+| Reading `CLAUDE_CONFIG_DIR` from the running process instead of a setting | Works on Linux only without extra tools, and does not tell which command starts the profile. |
+| Typing Claude Code's own `/restart` | Keeps the environment, but needs a Pro, Max or Ultra plan and a native install on macOS or Linux, not WSL. |
 | A heartbeat file for single-instance | Needs periodic writes and a staleness timeout; a local socket gives the same guarantee for free and doubles as a control channel. |
 
 ## Known limitations
@@ -155,7 +175,13 @@ Details:
 - **Permission mode** is read from the footer text (`auto mode on`, `accept edits on`,
   `plan mode on`, `bypass permissions on`). A future change of these texts would make the
   plugin pass the default mode, which is the safe direction.
-- **Agent names.** `herdr agent start` needs a name; panes without one get `cau-<pane>`.
+- **Agent names.** `herdr agent start` needs a name; panes without one get `cau-<pane>`
+  (default profile only).
+- **Profiles** are only recognized when `CLAUDE_CONFIG_DIR` comes from the environment. Set in
+  `~/.claude/settings.json`, it moves the sessions but not `.claude.json` (observed with
+  2.1.356), so folder trust cannot be read and the sessions wait.
+- **A profile's launcher must put its own flags first.** One that appends `--permission-mode`
+  after the passed arguments overrides the live mode.
 - **Configuration is per user**, shared by all herdr sessions on a machine (herdr keeps
   plugin config per user).
 - **Screen heuristics** depend on Claude Code's UI. If a future version changes the prompt

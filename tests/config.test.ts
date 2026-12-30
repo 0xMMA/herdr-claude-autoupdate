@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, loadConfig, parseConfig, writeDryRun } from "../src/config.ts";
@@ -104,4 +105,34 @@ test("R16: an empty config.json is treated as no settings; a failed write is rep
   writeFileSync(notADir, "x");
   const result = writeDryRun(join(notADir, "config"), false);
   assert.equal(result.ok, false);
+});
+
+test("R18: profiles map a launcher command to a Claude config directory", () => {
+  const dir = join(tempDir(), "work");
+  const { config, warnings } = parseConfig({ profiles: { "claude-work": dir, claude_oss: "~/.claude-oss" } });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(config.profiles, [
+    { launcher: "claude-work", configDir: dir },
+    { launcher: "claude_oss", configDir: join(homedir(), ".claude-oss") },
+  ]);
+  assert.deepEqual(parseConfig({}).config.profiles, []);
+});
+
+test("R18: an unusable profile is reported and ignored, the others stay", () => {
+  const dir = tempDir();
+  for (const [launcher, value] of [
+    ["claude; ls", dir],
+    ["a b", dir],
+    ["./claude", dir],
+    ["-p", dir],
+    ["x", "relative/dir"],
+    ["x", "~other/dir"],
+    ["x", ""],
+    ["x", 5],
+  ] as const) {
+    const { config, warnings } = parseConfig({ profiles: { [launcher]: value, good: dir } });
+    assert.deepEqual(config.profiles, [{ launcher: "good", configDir: dir }], `${launcher}: ${value}`);
+    assert.equal(warnings.length, 1);
+  }
+  for (const value of [["/d"], "x", null]) assert.equal(parseConfig({ profiles: value }).warnings.length, 1);
 });

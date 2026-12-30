@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { rebuildArgs, redactArgs } from "../src/args.ts";
+import { rebuildArgs, redactArgs, startedInBypassMode } from "../src/args.ts";
 
 const SID = "00000000-0000-4000-8000-0000000000aa";
 
@@ -80,4 +80,25 @@ test("R17: sensitive flag values are masked for the log", () => {
     redactArgs(["--model", "sonnet", "--mcp-config", "a.json", "{\"token\":1}", "--settings={\"k\":2}", "--resume", SID]),
     ["--model", "sonnet", "--mcp-config", "<redacted>", "<redacted>", "--settings=<redacted>", "--resume", SID],
   );
+});
+
+test("R3: flags that an alias or wrapper adds on every start do not pile up", () => {
+  // alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude --model opus --add-dir /srv/a'
+  const wrapper = ["--model", "opus", "--add-dir", "/srv/a"];
+  let argv = wrapper;
+  for (let i = 0; i < 3; i++) {
+    const { args } = rebuildArgs(argv, "id", "auto", "manual");
+    assert.deepEqual(args, [...wrapper, "--permission-mode", "auto", "--resume", "id"], `restart ${i + 1}`);
+    argv = [...wrapper, ...args];
+  }
+  // The last value counts, so the last copy is the one that stays.
+  assert.deepEqual(rebuildArgs(["--model", "a", "--model", "b", "--model", "a"], "id").args, ["--model", "b", "--model", "a", "--resume", "id"]);
+});
+
+test("R3: recognizes a start in bypass mode", () => {
+  assert.equal(startedInBypassMode(["--dangerously-skip-permissions"]), true);
+  assert.equal(startedInBypassMode(["--permission-mode", "bypassPermissions"]), true);
+  assert.equal(startedInBypassMode(["--permission-mode=bypassPermissions"]), true);
+  assert.equal(startedInBypassMode(["--allow-dangerously-skip-permissions", "--permission-mode", "plan"]), false);
+  assert.equal(startedInBypassMode(["--append-system-prompt", "--dangerously-skip-permissions"]), false, "a value, not a flag");
 });

@@ -16,7 +16,7 @@ import {
   readTrustedFolders,
   versionFromInstallPath,
 } from "../src/claude.ts";
-import { session, tempDir, writeSession } from "./helpers.ts";
+import { profile, session, tempDir, writeSession } from "./helpers.ts";
 
 const LAUNCHER = process.platform === "win32" ? "claude.exe" : "claude";
 
@@ -156,4 +156,22 @@ test("R14: finds the native installer's launcher even when herdr's PATH lacks it
 test("R14: system install locations are searched even without a home directory", () => {
   assert.deepEqual(standardLauncherDirs("linux", ""), ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]);
   assert.equal(standardLauncherDirs("win32", "C:\\Users\\u").length, 1);
+});
+
+test("R18: a process with files in two profiles belongs to the one it still writes to", () => {
+  // cp -r ~/.claude-work ~/.claude-oss while a session is open
+  const work = session({ pid: 7, statusUpdatedAt: 5, profile: profile("claude-work", "/home/u/.claude-work") });
+  const copy = { ...work, profile: profile("claude-oss", "/home/u/.claude-oss") };
+  const reported: string[][] = [];
+  const live = (sessions: (typeof work)[], alive = true) => liveSessions(sessions, () => alive, (c) => reported.push(c.map((s) => s.profile.launcher)));
+
+  for (const order of [[work, copy], [copy, work]]) assert.deepEqual(live(order), [], "nobody can tell which one is real");
+  assert.equal(reported.length, 2);
+  for (const order of [[{ ...work, statusUpdatedAt: 6 }, copy], [copy, { ...work, statusUpdatedAt: 6 }]]) {
+    assert.deepEqual(live(order).map((s) => s.profile.launcher), ["claude-work"]);
+  }
+  // A leftover of a crash whose pid now belongs to another session.
+  assert.deepEqual(live([{ ...copy, sessionId: "crashed", statusUpdatedAt: 1 }, work]).map((s) => s.sessionId), [work.sessionId]);
+  assert.deepEqual(live([work, copy], false), []);
+  assert.equal(reported.length, 2, "dead processes are not worth a warning");
 });

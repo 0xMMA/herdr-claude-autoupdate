@@ -11,7 +11,6 @@ import {
   isTrustedFolder,
   launcherFingerprint,
   liveSessions,
-  readSessions,
   readTrustedFolders,
   standardLauncherDirs,
   type ClaudeSession,
@@ -21,6 +20,7 @@ import { assess, hasPendingWork, restartCandidates, sessionGate, type Assessment
 import { HerdrError, type AgentInfo, type Herdr } from "./herdr.ts";
 import { serveExclusive, type Command } from "./ipc.ts";
 import type { Paths } from "./paths.ts";
+import { activeProfiles, readAllSessions, type Profile } from "./profiles.ts";
 import { restartPane, type Outcome, type RestartDeps } from "./restart.ts";
 import type { Store } from "./store.ts";
 import { isOlder } from "./version.ts";
@@ -62,7 +62,7 @@ export interface ClockSnapshot {
   installed: string | undefined;
   config: Config;
   configWarnings: string[];
-  panes: Array<{ pane: string | undefined; sessionId: string; version: string; outdated: boolean; status: string }>;
+  panes: Array<{ pane: string | undefined; sessionId: string; launcher: string; version: string; outdated: boolean; status: string }>;
 }
 
 const MAX_HERDR_FAILURES = 3;
@@ -81,6 +81,12 @@ export class Clock {
   private config: Config;
   private configWarnings: string[];
   private configStamp: string | undefined;
+  private profiles: Profile[] = [];
+  private profileWarnings: string[] = [];
+  /** Launchers that failed to bring a session back. Their other sessions are spared until a reload or a new version. */
+  private readonly failedLaunchers = new Set<string>();
+  /** Some process has equally old files in two profiles; its next write tells which one is real. */
+  private ambiguous = false;
   private launcher: string | undefined;
   private fingerprint: string | undefined;
   /** What `installed` was derived from: the launcher fingerprint or the fake version. */
@@ -177,12 +183,21 @@ export class Clock {
       launcher: this.launcher,
       installed: this.installed,
       config: this.config,
-      configWarnings: this.configWarnings,
+      configWarnings: [...this.configWarnings, ...this.profileWarnings],
       panes: this.assessments.map((a) => {
         const skip = this.skipped.get(a.session.sessionId);
         let status = a.verdict.ok ? "ready to restart" : a.verdict.reason;
         if (a.verdict.ok && skip && skip.until > now) status = `waiting: ${skip.reason}`;
-        return { pane: a.agent?.pane_id, sessionId: a.session.sessionId, version: a.session.version, outdated: a.outdated, status };
+        const { launcher } = a.session.profile;
+        if (a.verdict.ok && this.failedLaunchers.has(launcher)) status = `waiting: ${launcher} did not bring a session back; check it, then run tick`;
+        return {
+          pane: a.agent?.pane_id,
+          sessionId: a.session.sessionId,
+          launcher,
+          version: a.session.version,
+          outdated: a.outdated,
+          status,
+        };
       }),
     };
   }
@@ -198,6 +213,7 @@ export class Clock {
       this.configStamp = configStamp;
       this.reloadRequested = false;
       this.forced = true;
+      this.failedLaunchers.clear();
       ({ config: this.config, warnings: this.configWarnings } = loadConfig(this.ctx.paths.configDir));
       for (const warning of this.configWarnings) this.log(`config: ${warning}`);
       if (this.config.claudePath && /[\\/]versions[\\/][^\\/]+$/.test(this.config.claudePath)) {
@@ -238,11 +254,12 @@ export class Clock {
       return;
     }
 
-    const sessions = liveSessions(readSessions(this.ctx.paths.sessionsDir), this.ctx.isAlive);
+    const sessions = this.findSessions();
     const outdated = sessions.filter((s) => isOlder(s.version, installed));
     if (outdated.length === 0) {
       this.assessments = [];
-      this.enterIdle("all claude sessions are up to date");
+      if (this.ambiguous) this.unproductiveChecks++;
+      else this.enterIdle("all claude sessions are up to date");
       return;
     }
 
@@ -269,17 +286,18 @@ export class Clock {
       }
     }
 
-    // Claude's config is read at most once per check, and only when a session reaches the trust gate.
-    let trusted: string[] | undefined | null = null;
+    // Each profile's config is read at most once per check, and only when a session reaches the trust gate.
+    const trustedIn = new Map<string, string[] | undefined>();
     const home = this.ctx.home ?? homedir();
     const gitRoot = this.ctx.findGitRoot ?? findGitRoot;
     this.assessments = assess(sessions, this.agents, installed, marks, now, this.config, {
       agentsFresh,
-      isTrusted: (cwd) => {
-        if (trusted === null) {
-          trusted = readTrustedFolders(this.ctx.paths.claudeConfigFile);
-          if (!trusted) this.log(`cannot read ${this.ctx.paths.claudeConfigFile}; trying again later`);
+      isTrusted: ({ cwd, profile: { configFile } }) => {
+        if (!trustedIn.has(configFile)) {
+          trustedIn.set(configFile, readTrustedFolders(configFile));
+          if (!trustedIn.get(configFile)) this.log(`cannot read ${configFile}; trying again later`);
         }
+        const trusted = trustedIn.get(configFile);
         return trusted ? isTrustedFolder(cwd, trusted, home, gitRoot(cwd)) : undefined;
       },
     });
@@ -289,7 +307,7 @@ export class Clock {
     const acted = await this.restartOne(installed, now);
     this.unproductiveChecks = acted ? 0 : this.unproductiveChecks + 1;
 
-    if (!hasPendingWork(this.assessments)) this.enterIdle("no restartable outdated panes left");
+    if (!hasPendingWork(this.assessments) && !this.ambiguous) this.enterIdle("no restartable outdated panes left");
   }
 
   /** Tries candidates in order (longest idle first) until one is acted on; skips do not block the rest. */
@@ -322,7 +340,7 @@ export class Clock {
 
   private inBackoff(session: ClaudeSession, now: number): boolean {
     const skip = this.skipped.get(session.sessionId);
-    return skip !== undefined && skip.until > now;
+    return this.failedLaunchers.has(session.profile.launcher) || (skip !== undefined && skip.until > now);
   }
 
   private async resolveInstalled(fingerprint: string): Promise<string | undefined> {
@@ -330,6 +348,7 @@ export class Clock {
     const key = fake ? `fake:${fake}` : `real:${fingerprint}`;
     if (key !== this.installedKey) {
       this.installedKey = key;
+      this.failedLaunchers.clear(); // one more try per version, like for a session
       this.installed = undefined;
       this.defaultMode = undefined;
       this.lookupFailures = 0;
@@ -369,6 +388,21 @@ export class Clock {
       return configured.replace(/^~(?=$|[\\/])/, this.ctx.home ?? homedir());
     }
     return findLauncher(this.ctx.env, process.platform, this.ctx.standardDirs ?? standardLauncherDirs(process.platform, this.ctx.home ?? homedir()));
+  }
+
+  /** The profiles are looked up each time, because folders and links can change while the clock runs. */
+  private findSessions(): ClaudeSession[] {
+    const { profiles, warnings } = activeProfiles(this.ctx.paths, this.config.profiles);
+    this.ambiguous = false;
+    const sessions = liveSessions(readAllSessions(profiles), this.ctx.isAlive, (candidates) => {
+      this.ambiguous = true;
+      const names = candidates.map((s) => s.profile.launcher).join(" and ");
+      warnings.push(`profiles: ${names} have the same session file ${candidates[0]!.pid}.json (a copied folder?); that session is left alone for now`);
+    });
+    for (const warning of warnings) if (!this.profileWarnings.includes(warning)) this.log(`config: ${warning}`);
+    this.profiles = profiles;
+    this.profileWarnings = warnings;
+    return sessions;
   }
 
   private enterIdle(reason: string): void {
@@ -422,7 +456,7 @@ export class Clock {
       pluginId: this.ctx.pluginId,
       pluginRoot: this.ctx.pluginRoot,
       stateDir: this.ctx.paths.stateDir,
-      readSessions: () => readSessions(this.ctx.paths.sessionsDir),
+      readSessions: () => readAllSessions(this.profiles),
       isAlive: this.ctx.isAlive ?? isAlive,
       dryRunNow: () => loadConfig(this.ctx.paths.configDir).config.dryRun,
       log: (message: string) => this.log(message),
@@ -447,7 +481,7 @@ export class Clock {
         break;
       case "dry-run":
         store.setMark(session.sessionId, { version: installed, result: "dry-run", at });
-        this.log(`${pane} ${short(session)}: dry run, would restart with: claude ${redactArgs(outcome.args).join(" ")}`);
+        this.log(`${pane} ${short(session)}: dry run, would restart with: ${session.profile.launcher} ${redactArgs(outcome.args).join(" ")}`);
         break;
       case "declined":
         store.setMark(session.sessionId, { version: installed, result: "declined", at });
@@ -460,6 +494,10 @@ export class Clock {
       case "failed":
         store.setMark(session.sessionId, { version: installed, result: "failed", reason: outcome.reason, at });
         this.log(`${pane} ${short(session)}: FAILED: ${outcome.reason}`);
+        if (outcome.launcherFailed) {
+          this.failedLaunchers.add(session.profile.launcher);
+          this.log(`${session.profile.launcher}: leaving its other sessions alone until the next version, a change of config.json or the tick action`);
+        }
         await this.notify("Claude Code update: restart failed", `${pane}: ${outcome.reason}`);
         break;
       case "skipped":

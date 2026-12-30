@@ -92,6 +92,10 @@ Unit tests cannot cover herdr and Claude Code themselves. Before a release, chec
    appears when that machine is selected in the client; otherwise it runs out and the pane restarts.
 4. **A real Claude Code update.** Keep herdr attached through an update: outdated panes move
    to the new version after the quiet period and the clock returns to idle.
+5. **Profiles.** With a second config directory (`CLAUDE_CONFIG_DIR`, herdr integration
+   installed into it) behind an alias and in `profiles`: its pane restarts under the same
+   account (`/status` in Claude), keeps its agent name and draft, and a default pane next to
+   it stays on the default account.
 
 ## Pull requests
 
