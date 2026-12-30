@@ -78,3 +78,13 @@ test("R17: errors without herdr output do not repeat the command line", () => {
   );
   assert.equal(error.message, "herdr agent start failed (exit 1)");
 });
+
+test("R18: a command line is passed to herdr as one argument", async () => {
+  const { herdr, calls } = cli({ "pane run": "", "agent rename": "{}" });
+  await herdr.runInPane("w1:p2", "claude-work --add-dir '/srv/my dir'");
+  await herdr.agentRename("w1:p2", "reviewer");
+  assert.deepEqual(calls, [
+    ["pane", "run", "w1:p2", "claude-work --add-dir '/srv/my dir'"],
+    ["agent", "rename", "w1:p2", "reviewer"],
+  ]);
+});

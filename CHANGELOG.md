@@ -6,6 +6,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `profiles` setting for several Claude accounts on one machine (Linux and macOS), each with
+  its own `CLAUDE_CONFIG_DIR`. Their sessions are now updated too, and always resumed with the
+  command that belongs to the profile. (#7, thanks @mauro-mascia for the report and a first
+  implementation)
+
+### Changed
+
+- The status popup says that no countdown can open for the focused pane while it is open.
+
+### Fixed
+
+- Launch flags that an alias or wrapper adds on every start no longer pile up on the command
+  line, one more copy per restart.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed

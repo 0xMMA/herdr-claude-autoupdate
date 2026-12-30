@@ -1,5 +1,7 @@
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, normalize } from "node:path";
+import type { ProfileSetting } from "./profiles.ts";
 import { writeAtomic } from "./store.ts";
 
 export interface Config {
@@ -21,6 +23,8 @@ export interface Config {
   fakeInstalledVersion: string | undefined;
   /** Path of the `claude` launcher, when it is neither on herdr's PATH nor in a standard location. */
   claudePath: string | undefined;
+  /** Further Claude config directories, each with the command that starts Claude with it. */
+  profiles: readonly ProfileSetting[];
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -33,6 +37,7 @@ export const DEFAULT_CONFIG: Config = {
   toast: false,
   fakeInstalledVersion: undefined,
   claudePath: undefined,
+  profiles: [],
 };
 
 export const CONFIG_FILE = "config.json";
@@ -82,11 +87,37 @@ export function parseConfig(raw: unknown): LoadedConfig {
     } else if (name === "fake_installed_version") {
       if (typeof value === "string" || value === null) config.fakeInstalledVersion = value || undefined;
       else warnings.push("fake_installed_version must be a string");
+    } else if (name === "profiles") {
+      config.profiles = parseProfiles(value, warnings);
     } else {
       warnings.push(`unknown setting ${name} ignored`);
     }
   }
   return { config, warnings };
+}
+
+/**
+ * `{ "claude-work": "~/.claude-work" }`. The launcher is typed into a shell, so it must be a
+ * plain command name (which may be an alias or a function). A relative directory would mean
+ * another one for every pane, to Claude Code as well.
+ */
+function parseProfiles(value: unknown, warnings: string[]): ProfileSetting[] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    warnings.push("profiles must be an object of launcher commands and Claude config directories");
+    return [];
+  }
+  const profiles: ProfileSetting[] = [];
+  for (const [launcher, dir] of Object.entries(value)) {
+    const configDir = typeof dir === "string" ? normalize(dir.replace(/^~(?=$|[\\/])/, () => homedir())) : "";
+    if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(launcher)) {
+      warnings.push(`profiles: ${JSON.stringify(launcher)} is not a plain command name; ignored`);
+    } else if (!isAbsolute(configDir)) {
+      warnings.push(`profiles: the directory of ${launcher} must be an absolute path or start with ~; ignored`);
+    } else {
+      profiles.push({ launcher, configDir });
+    }
+  }
+  return profiles;
 }
 
 export function loadConfig(configDir: string): LoadedConfig {

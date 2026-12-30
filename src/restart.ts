@@ -1,6 +1,6 @@
 import { readFileSync, unlinkSync } from "node:fs";
 import { basename, join } from "node:path";
-import { rebuildArgs, type RebuiltArgs } from "./args.ts";
+import { rebuildArgs, startedInBypassMode, type RebuiltArgs } from "./args.ts";
 import type { ClaudeSession } from "./claude.ts";
 import type { Config } from "./config.ts";
 import {
@@ -12,7 +12,9 @@ import {
   type Assessment,
 } from "./gates.ts";
 import { HerdrError, type AgentInfo, type ForegroundProcess, type Herdr } from "./herdr.ts";
+import { DEFAULT_LAUNCHER } from "./profiles.ts";
 import { parseScreen, type ScreenInfo } from "./screen.ts";
+import { shellLine } from "./shell.ts";
 import { isOlder } from "./version.ts";
 
 export interface RestartDeps {
@@ -39,8 +41,12 @@ export type Outcome =
   | { kind: "declined" }
   /** Not now; try again on a later check. Nothing is recorded. */
   | { kind: "skipped"; reason: string }
-  /** Recorded; no further attempt for this session until the next Claude version. */
-  | { kind: "failed"; reason: string }
+  /**
+   * Recorded; no further attempt for this session until the next Claude version.
+   * `launcherFailed`: Claude did not come back with the profile's launcher, which would
+   * probably happen to the profile's other sessions too.
+   */
+  | { kind: "failed"; reason: string; launcherFailed?: true }
   /** Cannot be restarted in place at all; recorded like a failure, but nothing was touched. */
   | { kind: "unsupported"; reason: string };
 
@@ -53,6 +59,7 @@ export type CountdownAnswer = "proceed" | "cancel" | "unavailable" | "no-answer"
 const AGENT_START_TIMEOUT_MS = 60_000;
 const EXIT_WAIT_MS = 5_000;
 const VERIFY_TIMEOUT_MS = 30_000;
+const RENAME_TIMEOUT_MS = 10_000;
 /** herdr usually notices an exited agent within a second; its slowest process re-check runs every 5 s. */
 const PANE_RELEASE_TIMEOUT_MS = 15_000;
 
@@ -90,14 +97,15 @@ export function sameDraft(a: string, b: string): boolean {
 /**
  * Starts Claude in the pane, waiting for herdr to notice that the old process is gone.
  * Never waits for the user: once anything but the shell runs in the pane, it is theirs.
+ * Returns false when the user has already started Claude there.
  */
-async function startInReleasedPane(deps: RestartDeps, name: string, paneId: string, oldPid: number, args: string[]): Promise<void> {
+async function startInReleasedPane(deps: RestartDeps, name: string, paneId: string, oldPid: number, args: string[]): Promise<boolean> {
   const { herdr } = deps;
   const since = deps.now();
   for (let attempt = 1; ; attempt++) {
     try {
       await herdr.agentStart(name, paneId, args, AGENT_START_TIMEOUT_MS);
-      return;
+      return true;
     } catch (error) {
       if (!(error instanceof HerdrError && PANE_NOT_RELEASED.has(error.code))) throw error;
       if (deps.now() - since >= PANE_RELEASE_TIMEOUT_MS) throw error;
@@ -106,10 +114,68 @@ async function startInReleasedPane(deps: RestartDeps, name: string, paneId: stri
     await deps.sleep(500);
     const info = await herdr.processInfo(paneId);
     // The user resumed Claude by hand; the caller checks whether it is this session.
-    if (claudeStillInForeground(info, oldPid)) return;
+    if (claudeStillInForeground(info, oldPid)) return false;
     const other = info.foreground_processes.find((p) => p.pid !== info.shell_pid);
     if (other) throw new HerdrError("pane_in_use", `${other.name} was started in the pane meanwhile`);
   }
+}
+
+/**
+ * Types a profile's launcher into the pane. Unlike `herdr agent start`, `pane run` types into
+ * whatever is running, so this first waits until only the shell is left (a wrapper script may
+ * still be cleaning up after Claude). Returns false when the user has already started Claude
+ * there, or names the program that did not end in time.
+ */
+async function typeInReleasedPane(
+  deps: RestartDeps,
+  paneId: string,
+  oldPid: number,
+  line: string,
+): Promise<boolean | { inUseBy: string }> {
+  const { herdr } = deps;
+  const since = deps.now();
+  for (;;) {
+    const info = await herdr.processInfo(paneId);
+    // The user resumed Claude by hand; the caller checks whether it is this session.
+    if (claudeStillInForeground(info, oldPid)) return false;
+    // The shell must be listed: herdr leaves out processes it may not inspect (e.g. sudo).
+    const running = info.foreground_processes;
+    const other = running.find((p) => p.pid !== info.shell_pid);
+    if (running.length > 0 && !other) break;
+    if (deps.now() - since >= PANE_RELEASE_TIMEOUT_MS) return { inUseBy: other?.name ?? "an unknown program" };
+    await deps.sleep(500);
+  }
+  await herdr.runInPane(paneId, line);
+  return true;
+}
+
+/** How Claude is started again. */
+interface Launch {
+  rebuilt: RebuiltArgs;
+  /** The command line to type; undefined when herdr starts plain `claude` itself. */
+  line: string | undefined;
+}
+
+/** Decides how to start the session again, or returns why that is not possible in place. */
+function planLaunch(session: ClaudeSession, fresh: Fresh, deps: RestartDeps): Launch | string {
+  const argv = (fresh.proc.argv ?? []).slice(1);
+  // A worktree session lives elsewhere; `claude --resume` in the pane's directory would not find it.
+  if (argv.some((a) => a === "--worktree" || a === "-w" || a.startsWith("--worktree="))) {
+    return "started with --worktree; resume it yourself";
+  }
+  const rebuilt = rebuildArgs(argv, session.sessionId, fresh.screen.permissionMode, deps.defaultModeName);
+  const { launcher } = session.profile;
+  if (launcher === DEFAULT_LAUNCHER) return { rebuilt, line: undefined };
+
+  // herdr does not report them under WSL.
+  if (!fresh.proc.argv) return `herdr does not know its launch arguments; restart it yourself with ${launcher}`;
+  // The flag may come from the launcher, which then adds it again. It beats --permission-mode.
+  if (fresh.screen.permissionMode !== "bypassPermissions" && startedInBypassMode(argv)) {
+    return `bypass mode is off now, but ${launcher} could switch it on again; restart it yourself`;
+  }
+  const line = shellLine([launcher, ...rebuilt.args]);
+  if (line === undefined) return `its arguments cannot be typed safely into every shell; restart it yourself with ${launcher}`;
+  return { rebuilt, line };
 }
 
 interface Fresh {
@@ -129,7 +195,9 @@ async function freshCheck(candidate: Assessment, deps: RestartDeps): Promise<Fre
   const pane = paneGate(agent, session);
   if (!pane.ok) return pane.reason;
 
-  const file = deps.readSessions().find((s) => s.pid === session.pid && s.sessionId === session.sessionId);
+  const file = deps
+    .readSessions()
+    .find((s) => s.pid === session.pid && s.sessionId === session.sessionId && s.profile.launcher === session.profile.launcher);
   if (!file) return "the session file is gone";
   if (file.status !== "idle") return `claude is ${file.status}`;
 
@@ -153,10 +221,8 @@ export async function restartPane(candidate: Assessment, deps: RestartDeps): Pro
 
   let fresh = await freshCheck(candidate, deps);
   if (typeof fresh === "string") return { kind: "skipped", reason: fresh };
-  // A worktree session lives elsewhere; `claude --resume` in the pane's directory would not find it.
-  if ((fresh.proc.argv ?? []).some((a) => a === "--worktree" || a === "-w" || a.startsWith("--worktree="))) {
-    return { kind: "unsupported", reason: "started with --worktree; resume it yourself" };
-  }
+  let launch = planLaunch(session, fresh, deps);
+  if (typeof launch === "string") return { kind: "unsupported", reason: launch };
   // Without the CLI's name for the default mode, settings could widen the permissions on resume.
   if (fresh.screen.permissionMode === null && !deps.defaultModeName) {
     return { kind: "skipped", reason: "the default permission mode name is not known yet" };
@@ -173,9 +239,11 @@ export async function restartPane(candidate: Assessment, deps: RestartDeps): Pro
     // The popup took a few seconds; look again before touching anything.
     fresh = await freshCheck(candidate, deps);
     if (typeof fresh === "string") return { kind: "skipped", reason: fresh };
+    launch = planLaunch(session, fresh, deps);
+    if (typeof launch === "string") return { kind: "unsupported", reason: launch };
   }
 
-  const rebuilt = rebuildArgs((fresh.proc.argv ?? []).slice(1), session.sessionId, fresh.screen.permissionMode, deps.defaultModeName);
+  const { rebuilt } = launch;
   if (rebuilt.droppedUnknown.length > 0) {
     deps.log(`${paneId}: not carrying over unknown flags ${rebuilt.droppedUnknown.join(" ")}`);
   }
@@ -186,13 +254,13 @@ export async function restartPane(candidate: Assessment, deps: RestartDeps): Pro
 
   // From the first key on, any error must still end in a recorded outcome.
   try {
-    return await act(candidate, fresh, rebuilt, deps);
+    return await act(candidate, fresh, launch, deps);
   } catch (error) {
     return { kind: "failed", reason: `interrupted: ${(error as Error).message}` };
   }
 }
 
-async function act(candidate: Assessment, fresh: Fresh, rebuilt: RebuiltArgs, deps: RestartDeps): Promise<Outcome> {
+async function act(candidate: Assessment, fresh: Fresh, launch: Launch, deps: RestartDeps): Promise<Outcome> {
   const { session } = candidate;
   const paneId = candidate.agent!.pane_id;
   const { herdr } = deps;
@@ -227,10 +295,20 @@ async function act(candidate: Assessment, fresh: Fresh, rebuilt: RebuiltArgs, de
   if (!exited) return { kind: "failed", reason: "claude did not exit after Ctrl+C" };
 
   await deps.sleep(500);
-  const name = fresh.agent.name ?? agentNameFor(paneId);
+  const { launcher } = session.profile;
   let blockedAtStart = false;
+  // False when the user resumed Claude by hand before the plugin could.
+  let started = true;
   try {
-    await startInReleasedPane(deps, name, paneId, session.pid, rebuilt.args);
+    if (launch.line !== undefined) {
+      const result = await typeInReleasedPane(deps, paneId, session.pid, launch.line);
+      if (typeof result === "object") {
+        // Usually a wrapper or function that does more after Claude. The user may have started
+        // something just now, but a needless pause costs less than ending the other sessions.
+        return { kind: "failed", reason: `${result.inUseBy} is still running in the pane, so ${launcher} was not typed`, launcherFailed: true };
+      }
+      started = result;
+    } else started = await startInReleasedPane(deps, fresh.agent.name ?? agentNameFor(paneId), paneId, session.pid, launch.rebuilt.args);
   } catch (error) {
     // Blocked at startup (a dialog) still means Claude is running; it may need the user.
     if (!(error instanceof HerdrError && error.code === "agent_not_ready")) {
@@ -247,11 +325,16 @@ async function act(candidate: Assessment, fresh: Fresh, rebuilt: RebuiltArgs, de
         .find((s) => s.sessionId === session.sessionId && !before.has(s.pid) && deps.isAlive(s.pid));
       return resumed !== undefined;
     },
-    VERIFY_TIMEOUT_MS,
+    // herdr has already waited for Claude to be ready; a typed command has only just been sent.
+    launch.line === undefined ? VERIFY_TIMEOUT_MS : AGENT_START_TIMEOUT_MS,
     1000,
     deps,
   );
   if (!resumed) {
+    if (started && launch.line !== undefined) {
+      blockedAtStart = await isBlocked(deps, paneId);
+      if (!blockedAtStart) return { kind: "failed", reason: `${launcher} did not bring the session back`, launcherFailed: true };
+    }
     return {
       kind: "failed",
       reason: blockedAtStart
@@ -260,13 +343,46 @@ async function act(candidate: Assessment, fresh: Fresh, rebuilt: RebuiltArgs, de
     };
   }
 
+  if (resumed.profile.launcher !== launcher) {
+    const reason = `came back under ${resumed.profile.launcher} instead of ${launcher}; exit it and resume it yourself`;
+    return started ? { kind: "failed", reason, launcherFailed: true } : { kind: "failed", reason };
+  }
+
   // The draft goes back first: it must not depend on the version check below.
   const draftRestored = draft === undefined ? undefined : await restoreDraft(deps, paneId, draft);
+
+  // `herdr agent start` sets the name; after a typed command the pane has lost it.
+  if (launch.line !== undefined && fresh.agent.name) await restoreName(deps, paneId, fresh.agent.name);
 
   if (isOlder(resumed.version, deps.installed)) {
     return { kind: "failed", reason: `resumed, but still on ${resumed.version}` };
   }
   return { kind: "restarted", draftRestored };
+}
+
+async function isBlocked(deps: RestartDeps, paneId: string): Promise<boolean> {
+  try {
+    return (await deps.herdr.agentGet(paneId)).agent_status === "blocked";
+  } catch {
+    return false; // herdr sees no agent in the pane
+  }
+}
+
+/** herdr accepts a name only once it has detected the new Claude. */
+async function restoreName(deps: RestartDeps, paneId: string, name: string): Promise<void> {
+  let problem = "";
+  const rename = async () => {
+    try {
+      await deps.herdr.agentRename(paneId, name);
+      return true;
+    } catch (error) {
+      problem = (error as Error).message;
+      return false;
+    }
+  };
+  if (!(await waitFor(rename, RENAME_TIMEOUT_MS, 500, deps))) {
+    deps.log(`${paneId}: could not give the pane its agent name ${name} back (${problem})`);
+  }
 }
 
 async function restoreDraft(deps: RestartDeps, paneId: string, draft: string): Promise<boolean> {

@@ -4,7 +4,7 @@
 
 ## Requirements
 
-<!-- Which requirements in docs/requirements.md does this touch (R1-R17)? Does it change one? -->
+<!-- Which requirements in docs/requirements.md does this touch (R1-R18)? Does it change one? -->
 
 ## Checklist
 

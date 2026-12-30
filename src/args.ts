@@ -189,11 +189,24 @@ export function rebuildArgs(
     else if (defaultModeName) kept.push(["--permission-mode", defaultModeName]);
   }
 
+  // An alias or wrapper adds its own flags again on every start. Without this, each restart
+  // would carry over one more copy of them. The last copy stays, because the last one counts.
+  const keys = kept.map((tokens) => tokens.join("\0"));
+  kept = kept.filter((_, i) => keys.lastIndexOf(keys[i]!) === i);
+
   return {
     args: [...kept.flat(), "--resume", sessionId],
     droppedUnknown,
     droppedPositionals,
   };
+}
+
+/** Whether Claude was started in bypass mode, by the user or by the wrapper that ran it. */
+export function startedInBypassMode(argv: readonly string[]): boolean {
+  return parseGroups(argv).some(({ tokens, name }) => {
+    if (name === "--dangerously-skip-permissions") return true;
+    return name === "--permission-mode" && /(?:^|=)bypassPermissions$/.test(tokens.at(-1)!);
+  });
 }
 
 /** Flags whose values may hold credentials or long private text. */

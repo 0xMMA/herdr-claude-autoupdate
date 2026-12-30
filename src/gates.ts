@@ -99,11 +99,11 @@ export interface AssessOptions {
   /** The agent list was fetched in this check. A session missing from an older list is not final. */
   agentsFresh: boolean;
   /**
-   * Whether Claude starts in this folder without a trust dialog (see `isTrustedFolder`);
+   * Whether Claude starts in this session's folder without a trust dialog (see `isTrustedFolder`);
    * `undefined` when that cannot be told right now. Only called for sessions that passed
    * every other gate.
    */
-  isTrusted: (cwd: string) => boolean | undefined;
+  isTrusted: (session: ClaudeSession) => boolean | undefined;
 }
 
 const DEFAULT_ASSESS: AssessOptions = { agentsFresh: true, isTrusted: () => true };
@@ -140,7 +140,7 @@ export function assess(
     if (verdict.ok) verdict = paneGate(agent, session);
     // A restart would stop at Claude's trust dialog, whose default answer exits.
     if (verdict.ok) {
-      const trusted = options.isTrusted(session.cwd);
+      const trusted = options.isTrusted(session);
       if (trusted === undefined) verdict = wait("cannot read Claude's trusted folders right now");
       else if (!trusted) verdict = never("folder not trusted permanently (e.g. the home directory); restart it yourself");
     }

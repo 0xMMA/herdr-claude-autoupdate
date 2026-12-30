@@ -2,13 +2,14 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findLauncher, installedVersion, readSessions } from "./claude.ts";
+import { findLauncher, installedVersion } from "./claude.ts";
 import { Clock, type ClockSnapshot } from "./clock.ts";
 import { loadConfig, writeDryRun } from "./config.ts";
 import { runCountdown } from "./countdown.ts";
 import { HerdrCli } from "./herdr.ts";
 import { isRunning, request } from "./ipc.ts";
 import { resolvePaths } from "./paths.ts";
+import { DEFAULT_LAUNCHER, activeProfiles, readAllSessions } from "./profiles.ts";
 import { Store } from "./store.ts";
 import { isOlder } from "./version.ts";
 
@@ -161,10 +162,12 @@ async function status(paths: ReturnType<typeof resolvePaths>, waitForKey: boolea
     lines.push("");
     if (snapshot.panes.length === 0) lines.push("no outdated Claude sessions");
     for (const p of snapshot.panes) {
-      lines.push(`  ${(p.pane ?? "-").padEnd(8)} ${p.sessionId.slice(0, 8)}  ${p.version.padEnd(9)} ${p.outdated ? p.status : "up to date"}`);
+      // A clock that still runs an older version of the plugin does not send the launcher.
+      lines.push(`  ${(p.pane ?? "-").padEnd(8)} ${p.sessionId.slice(0, 8)}  ${p.version.padEnd(9)} ${p.outdated ? p.status : "up to date"}${(p.launcher ?? DEFAULT_LAUNCHER) === DEFAULT_LAUNCHER ? "" : `  [${p.launcher}]`}`);
     }
   } else {
     const { config, warnings } = loadConfig(paths.configDir);
+    const profiles = activeProfiles(paths, config.profiles);
     const launcher = config.claudePath || findLauncher();
     let installed: string | undefined;
     try {
@@ -172,11 +175,11 @@ async function status(paths: ReturnType<typeof resolvePaths>, waitForKey: boolea
     } catch {
       installed = undefined;
     }
-    const outdated = installed ? readSessions(paths.sessionsDir).filter((s) => isOlder(s.version, installed)) : [];
+    const outdated = installed ? readAllSessions(profiles.profiles).filter((s) => isOlder(s.version, installed)) : [];
     lines.push("clock:      NOT running (start it with the ensure-clock action)");
     lines.push(`claude:     ${launcher ?? "not found (set claude_path in config.json)"} (${installed ?? "version unknown"})`);
     lines.push(`dry run:    ${config.dryRun ? "yes" : "no"}`);
-    for (const warning of warnings) lines.push(`config:     ${warning}`);
+    for (const warning of [...warnings, ...profiles.warnings]) lines.push(`config:     ${warning}`);
     lines.push(`outdated Claude sessions on this machine: ${outdated.length}`);
   }
   lines.push("");
@@ -188,7 +191,9 @@ async function status(paths: ReturnType<typeof resolvePaths>, waitForKey: boolea
 
   console.log(lines.join("\n"));
   if (waitForKey && process.stdin.isTTY) {
-    console.log("\npress any key to close");
+    // herdr shows one popup at a time, so this one keeps the countdown from opening.
+    const blocks = snapshot && !snapshot.config.dryRun ? " (no countdown can open for the focused pane until then)" : "";
+    console.log(`\npress any key to close${blocks}`);
     process.stdin.setRawMode(true);
     process.stdin.resume();
     await new Promise((resolve) => process.stdin.once("data", resolve));

@@ -44,6 +44,9 @@ export interface Herdr {
   readScreen(paneId: string): Promise<string>;
   sendKeys(paneId: string, keys: string[]): Promise<void>;
   agentStart(name: string, paneId: string, args: string[], timeoutMs: number): Promise<void>;
+  agentRename(paneId: string, name: string): Promise<void>;
+  /** Types a command line into the pane and submits it, whatever runs there. */
+  runInPane(paneId: string, line: string): Promise<void>;
   openPluginPane(pluginId: string, entrypoint: string, cwd: string, env: Record<string, string>): Promise<void>;
   notify(title: string, body: string): Promise<void>;
   pluginEnabled(pluginId: string): Promise<boolean | undefined>;
@@ -119,6 +122,14 @@ export class HerdrCli implements Herdr {
       ["agent", "start", name, "--kind", "claude", "--pane", paneId, "--timeout", String(timeoutMs), "--", ...args],
       timeoutMs + TIMEOUT_MS,
     );
+  }
+
+  async agentRename(paneId: string, name: string): Promise<void> {
+    await this.run(["agent", "rename", paneId, name]);
+  }
+
+  async runInPane(paneId: string, line: string): Promise<void> {
+    await this.run(["pane", "run", paneId, line]);
   }
 
   async openPluginPane(pluginId: string, entrypoint: string, cwd: string, env: Record<string, string>): Promise<void> {

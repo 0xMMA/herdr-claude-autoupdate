@@ -6,12 +6,12 @@ import type { Config } from "../src/config.ts";
 import type { Assessment } from "../src/gates.ts";
 import { HerdrError } from "../src/herdr.ts";
 import { agentNameFor, restartPane, sameDraft, type RestartDeps } from "../src/restart.ts";
-import { NBSP, FakeHerdr, agent, config, processInfo, screen, session, tempDir } from "./helpers.ts";
+import { NBSP, FakeHerdr, agent, config, processInfo, profile, screen, session, tempDir } from "./helpers.ts";
 
 const INSTALLED = "2.1.290";
 const OLD = session({ pid: 4242, version: "2.1.289", statusUpdatedAt: 0 });
 const CLAUDE = { pid: 4242, name: "claude", argv: ["/usr/bin/claude", "--model", "sonnet", "--resume", "stale-id"] };
-const SHELL_ONLY = processInfo([]);
+const SHELL_ONLY = processInfo([{ pid: 100, name: "bash" }]);
 const EMPTY = screen({});
 
 function candidate(focused = false): Assessment {
@@ -402,4 +402,165 @@ test("R16: switching to dry run stops a restart that is about to start", async (
   herdr.screens = [EMPTY];
   assert.equal((await restartPane(candidate(), deps)).kind, "dry-run");
   assert.equal(herdr.count("sendKeys"), 0);
+});
+
+const WORK = profile("claude-work", "/home/u/.claude-work");
+
+function setupWork(argv: string[] = ["claude", "--model", "sonnet"], over: Partial<Config> = {}) {
+  const s = setup(over);
+  const old = { ...OLD, profile: WORK };
+  s.setSessions([old]);
+  s.herdr.onAgentStart = () => s.setSessions([session({ pid: 5000, version: INSTALLED, profile: WORK })]);
+  s.herdr.agentGets = [agent()];
+  s.herdr.processInfos = [processInfo([{ ...CLAUDE, argv }]), SHELL_ONLY];
+  s.herdr.screens = [EMPTY];
+  return { ...s, work: { ...candidate(), session: old } };
+}
+const typed = (herdr: FakeHerdr) => herdr.calls.filter((c) => c.method === "runInPane").map((c) => c.args);
+
+test("R18: a profile's session is resumed with the profile's launcher", async () => {
+  const { herdr, deps, work } = setupWork(["claude", "--add-dir", "/srv/my dir"]);
+  assert.deepEqual(await restartPane(work, deps), { kind: "restarted", draftRestored: undefined });
+  assert.deepEqual(typed(herdr), [["w1:p2", `claude-work --add-dir '/srv/my dir' --permission-mode auto --resume ${OLD.sessionId}`]]);
+  assert.equal(herdr.count("agentStart"), 0, "herdr would start plain claude, in the default profile");
+  assert.equal(herdr.count("agentRename"), 0, "an unnamed pane stays unnamed");
+});
+
+test("R18: nothing is typed while anything but the shell runs in the pane", async () => {
+  // A wrapper script outlives Claude for a moment.
+  const wrapper = processInfo([{ pid: 300, name: "bash" }]);
+  const slow = setupWork();
+  slow.herdr.processInfos = [processInfo([CLAUDE]), wrapper, wrapper, wrapper, processInfo([{ pid: 100, name: "bash" }])];
+  assert.equal((await restartPane(slow.work, slow.deps)).kind, "restarted");
+  assert.equal(typed(slow.herdr).length, 1);
+
+  // herdr leaves out what it may not inspect, e.g. sudo on macOS.
+  const hidden = setupWork();
+  hidden.herdr.processInfos = [processInfo([CLAUDE]), processInfo([])];
+  assert.deepEqual(await restartPane(hidden.work, hidden.deps), {
+    kind: "failed",
+    reason: "an unknown program is still running in the pane, so claude-work was not typed",
+    launcherFailed: true,
+  });
+  assert.equal(typed(hidden.herdr).length, 0);
+
+  const busy = setupWork();
+  busy.herdr.processInfos = [processInfo([CLAUDE]), processInfo([{ pid: 300, name: "vim" }])];
+  const outcome = await restartPane(busy.work, busy.deps);
+  assert.deepEqual(outcome, { kind: "failed", reason: "vim is still running in the pane, so claude-work was not typed", launcherFailed: true });
+  assert.equal(typed(busy.herdr).length, 0);
+});
+
+test("R18: if the user resumes the session by hand first, nothing is typed", async () => {
+  const { herdr, deps, work, setSessions } = setupWork();
+  herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY, processInfo([{ pid: 5000, name: "claude" }])];
+  const readSessions = deps.readSessions;
+  deps.readSessions = () => {
+    if (herdr.count("processInfo") >= 3) setSessions([session({ pid: 5000, version: INSTALLED, profile: WORK })]);
+    return readSessions();
+  };
+  assert.equal((await restartPane(work, deps)).kind, "restarted");
+  assert.equal(typed(herdr).length, 0);
+});
+
+test("R18: a session that comes back under another profile is reported", async () => {
+  const { herdr, deps, work, setSessions } = setupWork();
+  herdr.onAgentStart = () => setSessions([session({ pid: 5000, version: INSTALLED })]);
+  const outcome = await restartPane(work, deps);
+  assert.deepEqual(outcome, {
+    kind: "failed",
+    reason: "came back under claude instead of claude-work; exit it and resume it yourself",
+    launcherFailed: true,
+  });
+});
+
+test("R18: the pane keeps its agent name", async () => {
+  const { herdr, deps, work, logs } = setupWork();
+  herdr.agentGets = [agent({ name: "reviewer" })];
+  herdr.renameRejections = [new HerdrError("agent_not_found", "not detected yet")];
+  assert.equal((await restartPane(work, deps)).kind, "restarted");
+  assert.deepEqual(herdr.calls.filter((c) => c.method === "agentRename").map((c) => c.args), [["w1:p2", "reviewer"], ["w1:p2", "reviewer"]]);
+
+  const lost = setupWork();
+  lost.herdr.agentGets = [agent({ name: "reviewer" })];
+  lost.herdr.renameRejections = Array.from({ length: 100 }, () => new HerdrError("agent_name_taken", "taken"));
+  assert.equal((await restartPane(lost.work, lost.deps)).kind, "restarted", "the restart itself worked");
+  assert.match(lost.logs.join("\n"), /could not give the pane its agent name reviewer back \(taken\)/);
+  assert.equal(logs.join("\n").includes("agent name"), false);
+});
+
+test("R3/R18: bypass mode that was switched off is not switched on again by the launcher", async () => {
+  // e.g. alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude --dangerously-skip-permissions'
+  const { herdr, deps, work } = setupWork(["claude", "--dangerously-skip-permissions"]);
+  const outcome = await restartPane(work, deps); // the footer shows auto mode
+  assert.equal(outcome.kind, "unsupported");
+  assert.match((outcome as { reason: string }).reason, /bypass mode is off now, but claude-work could switch it on again/);
+  assert.equal(herdr.count("sendKeys"), 0);
+
+  const still = setupWork(["claude", "--dangerously-skip-permissions"]);
+  still.herdr.screens = [screen({ footer: "  ⏵⏵ bypass permissions on (shift+tab to cycle)" })];
+  assert.equal((await restartPane(still.work, still.deps)).kind, "restarted");
+});
+
+test("R16/R18: arguments that cannot be typed safely are refused before the first key", async () => {
+  for (const over of [{}, { dryRun: true }]) {
+    const { herdr, deps, work } = setupWork(["claude", "--append-system-prompt", "two\nlines"], over);
+    assert.equal((await restartPane(work, deps)).kind, "unsupported");
+    assert.equal(herdr.count("sendKeys") + typed(herdr).length, 0);
+  }
+});
+
+test("R18: a dialog after a typed start is named as the reason", async () => {
+  const { herdr, deps, work } = setupWork();
+  herdr.onAgentStart = () => {
+    herdr.agentGets = [agent({ agent_status: "blocked" })];
+  };
+  const outcome = await restartPane(work, deps);
+  assert.deepEqual(outcome, { kind: "failed", reason: "claude started but waits for input in a dialog; answer it in the pane" });
+});
+
+test("R18: unknown launch arguments are not taken for none", async () => {
+  // herdr reports no argv for agents under WSL.
+  const { herdr, deps, work } = setupWork();
+  herdr.processInfos = [{ ...processInfo([]), foreground_processes: [{ pid: CLAUDE.pid, name: "claude", argv: null }] }];
+  const outcome = await restartPane(work, deps);
+  assert.deepEqual(outcome, { kind: "unsupported", reason: "herdr does not know its launch arguments; restart it yourself with claude-work" });
+  assert.equal(herdr.count("sendKeys"), 0);
+});
+
+test("R18: a launcher that does not bring the session back is named", async () => {
+  const { herdr, deps, work } = setupWork();
+  herdr.onAgentStart = undefined; // e.g. "claude-work: command not found"
+  assert.deepEqual(await restartPane(work, deps), { kind: "failed", reason: "claude-work did not bring the session back", launcherFailed: true });
+});
+
+test("R18: a launcher that goes on after Claude has exited is named", async () => {
+  // A wrapper script runs beside Claude from the start; what a shell function calls next does not.
+  const wrapper = { pid: 300, name: "bash" };
+  const next = { pid: 301, name: "rsync" };
+  for (const [before, after] of [[[wrapper, CLAUDE], [next, wrapper]], [[CLAUDE], [next]]]) {
+    const { herdr, deps, work } = setupWork();
+    herdr.processInfos = [processInfo(before!), processInfo(after!)];
+    const outcome = await restartPane(work, deps);
+    assert.deepEqual(outcome, { kind: "failed", reason: "rsync is still running in the pane, so claude-work was not typed", launcherFailed: true });
+    assert.equal(typed(herdr).length, 0);
+  }
+});
+
+test("R18: the launcher is not blamed when it was never typed", async () => {
+  // The user starts another Claude session in the pane before the plugin can type.
+  const { herdr, deps, work } = setupWork();
+  herdr.processInfos = [processInfo([CLAUDE]), SHELL_ONLY, processInfo([{ pid: 6000, name: "claude" }])];
+  assert.deepEqual(await restartPane(work, deps), { kind: "failed", reason: "the resumed session did not come up" });
+  assert.equal(typed(herdr).length, 0);
+});
+
+test("R18: a default session that lands in a profile is reported as the launcher's fault", async () => {
+  // The shell exports CLAUDE_CONFIG_DIR, but config.json has no entry for plain claude.
+  const { herdr, deps, work } = setupWork();
+  const standard = { ...work, session: { ...work.session, profile: profile("claude", "/home/u/.claude") } };
+  let sessions = [standard.session];
+  herdr.onAgentStart = () => (sessions = [{ ...work.session, pid: 6000, version: "2.1.290" }]);
+  const outcome = await restartPane(standard, { ...deps, readSessions: () => sessions });
+  assert.deepEqual(outcome, { kind: "failed", reason: "came back under claude-work instead of claude; exit it and resume it yourself", launcherFailed: true });
 });

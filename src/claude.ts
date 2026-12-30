@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
+import type { Profile } from "./profiles.ts";
 import { formatVersion, parseVersion } from "./version.ts";
 
 const execFileAsync = promisify(execFile);
@@ -108,8 +109,8 @@ export async function defaultModeName(launcher: string): Promise<string | undefi
 }
 
 /**
- * Folders Claude Code trusts permanently, from its global config (`~/.claude.json`,
- * `projects.<path>.hasTrustDialogAccepted`). Undefined if the file cannot be read, in which
+ * Folders Claude Code trusts permanently, from its global config (`~/.claude.json`, or
+ * `.claude.json` in `CLAUDE_CONFIG_DIR`; `projects.<path>.hasTrustDialogAccepted`). Undefined if the file cannot be read, in which
  * case nothing counts as trusted.
  */
 export function readTrustedFolders(configFile: string): string[] | undefined {
@@ -170,18 +171,39 @@ export function isAlive(pid: number): boolean {
 /**
  * Drops files of processes that no longer exist (left behind by a crash) and keeps one
  * entry per session id, the most recently updated one.
+ *
+ * A process writes to one profile only. If several have a file for it (a copied config
+ * directory, or a leftover whose pid is in use again), the newest is the real one. When they
+ * are equally old nobody can tell, so the process is dropped and reported.
  */
-export function liveSessions(sessions: readonly ClaudeSession[], alive: (pid: number) => boolean = isAlive): ClaudeSession[] {
-  const byId = new Map<string, ClaudeSession>();
+export function liveSessions(
+  sessions: readonly ClaudeSession[],
+  alive: (pid: number) => boolean = isAlive,
+  onAmbiguous: (candidates: readonly ClaudeSession[]) => void = () => {},
+): ClaudeSession[] {
+  const byPid = new Map<number, ClaudeSession[]>();
   for (const session of sessions) {
     if (!alive(session.pid)) continue;
+    const seen = byPid.get(session.pid);
+    if (!seen || session.statusUpdatedAt > seen[0]!.statusUpdatedAt) byPid.set(session.pid, [session]);
+    else if (session.statusUpdatedAt === seen[0]!.statusUpdatedAt) seen.push(session);
+  }
+
+  const byId = new Map<string, ClaudeSession>();
+  for (const candidates of byPid.values()) {
+    if (candidates.length > 1) {
+      onAmbiguous(candidates);
+      continue;
+    }
+    const session = candidates[0]!;
     const seen = byId.get(session.sessionId);
     if (!seen || session.statusUpdatedAt > seen.statusUpdatedAt) byId.set(session.sessionId, session);
   }
   return [...byId.values()];
 }
 
-export interface ClaudeSession {
+/** What Claude Code writes about a running session. */
+export interface SessionFile {
   pid: number;
   sessionId: string;
   cwd: string;
@@ -192,8 +214,13 @@ export interface ClaudeSession {
   kind: string;
 }
 
+export interface ClaudeSession extends SessionFile {
+  /** The profile in whose folder the session file was found. */
+  profile: Profile;
+}
+
 /** Parses one `~/.claude/sessions/<pid>.json`. Returns undefined for anything unexpected. */
-export function parseSession(raw: unknown): ClaudeSession | undefined {
+export function parseSession(raw: unknown): SessionFile | undefined {
   if (typeof raw !== "object" || raw === null) return undefined;
   const r = raw as Record<string, unknown>;
   if (
@@ -216,14 +243,14 @@ export function parseSession(raw: unknown): ClaudeSession | undefined {
   };
 }
 
-export function readSessions(sessionsDir: string): ClaudeSession[] {
+export function readSessions(sessionsDir: string): SessionFile[] {
   let names: string[];
   try {
     names = readdirSync(sessionsDir);
   } catch {
     return [];
   }
-  const sessions: ClaudeSession[] = [];
+  const sessions: SessionFile[] = [];
   for (const name of names) {
     if (!/^\d+\.json$/.test(name)) continue;
     try {

@@ -181,7 +181,7 @@ changelog, issue and PR templates, CI, and this document.
 there is a dry-run mode and a readable log.
 **Rationale:** An automation that types into terminals must fail safe.
 **Acceptance:**
-- The plugin only sends `Ctrl+C`; a Claude that does not exit is left running and reported.
+- To end Claude, the plugin only sends `Ctrl+C`; a Claude that does not exit is left running and reported.
 - After `done`, `failed` or `declined` for a version, a session is not tried again until a newer version is installed.
 - Dry run is the default after installation.
 - Every decision that changes something is logged.
@@ -195,3 +195,29 @@ data. The log stays on the machine and the plugin makes no network connections.
 the code makes no network calls; the plugin's state directory and files are private to the
 user on Linux and macOS; values of flags that can hold credentials are masked in the log.
 **Source:** Derived. **Verified by:** `scripts/check-private.mjs`, CI.
+
+## R18 Keep the Claude profile
+
+**Requirement:** A session that runs under its own Claude config directory
+(`CLAUDE_CONFIG_DIR`) is resumed under the same one, or not touched at all.
+**Rationale:** The directory decides which account is used. A session that quietly continues
+under another account is worse than an old version. With a shared `projects` folder that can
+happen: Claude Code asks before it continues a session of another account (since 2.1.339), but
+did not with API keys (observed with 2.1.358).
+**Acceptance:**
+- `profiles` maps the command that starts Claude to its config directory. Without the
+  setting nothing changes.
+- Folder trust is read from the profile's own `.claude.json`.
+- The session is resumed with that command, only after herdr lists nothing but the shell in
+  the pane, and only with arguments that sh, bash, zsh, ksh, fish and PowerShell 7.3+ read the
+  same way. If the arguments are unknown, the session is left alone.
+- When a command does not bring a session back, or keeps running after Claude has exited, the
+  profile's other sessions are not tried until the configuration is reloaded or a newer
+  version is installed.
+- On Windows the setting is ignored with a warning, because herdr does not show there whether
+  another program still runs in the pane.
+- Sessions that cannot be assigned to exactly one profile are left alone, and so are sessions
+  whose switched-off bypass mode the command could switch on again.
+- A restart counts as done only when the session is back under the same profile. The pane
+  keeps its agent name.
+**Source:** Stated (requested in issue #7). **Verified by:** `profiles.test.ts`, `shell.test.ts`, `config.test.ts`, `restart.test.ts`, `clock.test.ts`, manual check 5.

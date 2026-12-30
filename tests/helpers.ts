@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ClaudeSession } from "../src/claude.ts";
 import { DEFAULT_CONFIG, type Config } from "../src/config.ts";
 import type { AgentInfo, Herdr, ProcessInfo } from "../src/herdr.ts";
+import type { Profile } from "../src/profiles.ts";
 
 export const RULE_STYLE = "\u001b[0m\u001b[38;2;136;136;136m";
 export const NBSP = " ";
@@ -32,6 +33,10 @@ export function screen(options: {
 
 export const DIM = (text: string) => `\u001b[2m\u001b[38;2;153;153;153m${text}\u001b[0m`;
 
+export function profile(launcher = "claude", dir = "/home/u/.claude"): Profile {
+  return { launcher, sessionsDir: join(dir, "sessions"), configFile: join(dir, ".claude.json") };
+}
+
 export function session(overrides: Partial<ClaudeSession> = {}): ClaudeSession {
   return {
     pid: 4242,
@@ -41,6 +46,7 @@ export function session(overrides: Partial<ClaudeSession> = {}): ClaudeSession {
     status: "idle",
     statusUpdatedAt: 0,
     kind: "interactive",
+    profile: profile(),
     ...overrides,
   };
 }
@@ -68,7 +74,8 @@ export function tempDir(prefix = "cau-test-"): string {
 
 export function writeSession(dir: string, s: ClaudeSession): void {
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${s.pid}.json`), JSON.stringify(s));
+  const { profile: _, ...file } = s; // Claude Code does not record the profile
+  writeFileSync(join(dir, `${s.pid}.json`), JSON.stringify(file));
 }
 
 export function processInfo(pids: Array<{ pid: number; name: string; argv?: string[] }>): ProcessInfo {
@@ -140,6 +147,17 @@ export class FakeHerdr implements Herdr {
     if (rejection) throw rejection;
     this.onAgentStart?.();
     if (this.startError) throw this.startError;
+  }
+  /** Rejections for the first agentRename calls, one per call; later calls succeed. */
+  renameRejections: Error[] = [];
+  async agentRename(paneId: string, name: string): Promise<void> {
+    this.calls.push({ method: "agentRename", args: [paneId, name] });
+    const rejection = this.renameRejections.shift();
+    if (rejection) throw rejection;
+  }
+  async runInPane(paneId: string, line: string): Promise<void> {
+    this.calls.push({ method: "runInPane", args: [paneId, line] });
+    this.onAgentStart?.();
   }
   async openPluginPane(pluginId: string, entrypoint: string, cwd: string, env: Record<string, string>): Promise<void> {
     this.calls.push({ method: "openPluginPane", args: [pluginId, entrypoint, cwd, env] });
