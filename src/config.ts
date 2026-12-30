@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, normalize } from "node:path";
 import type { ProfileSetting } from "./profiles.ts";
 import { writeAtomic } from "./store.ts";
 
@@ -108,7 +108,7 @@ function parseProfiles(value: unknown, warnings: string[]): ProfileSetting[] {
   }
   const profiles: ProfileSetting[] = [];
   for (const [launcher, dir] of Object.entries(value)) {
-    const configDir = typeof dir === "string" ? dir.replace(/^~(?=$|[\\/])/, homedir()) : "";
+    const configDir = typeof dir === "string" ? normalize(dir.replace(/^~(?=$|[\\/])/, () => homedir())) : "";
     if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(launcher)) {
       warnings.push(`profiles: ${JSON.stringify(launcher)} is not a plain command name; ignored`);
     } else if (!isAbsolute(configDir)) {
